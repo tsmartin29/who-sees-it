@@ -427,15 +427,18 @@ BUILDS = re.compile(r"(^|/)([A-Z][^/.]*|makefile|CMakeLists\.txt|(package(-lock)
 DATA = re.compile(r"\.(json[5c]?|ya?ml|toml|ini|cfg|conf|properties|env|xml|svg|csv|tsv|txt|md|mdx|rst|adoc|po|pot|mo|strings|resx|xliff?|arb|ftl|list|dat|data|bin|db|sqlite3?"
                   r"|snap|golden|expected|out|log|key|pem|crt|png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|wav|mp3|mp4|woff2?|ttf)$", re.I)
 # What a test prints when it calls something that is not there, or cannot be built. Red then says nothing about the fault.
-MISSING = re.compile(
+MISSING = re.compile("|".join((
     r"ImportError|ModuleNotFoundError|NameError|AttributeError: (module|type object|<|'(?!NoneType)\w+' object)|unexpected keyword argument|positional arguments? but|missing \d+ required"
-    r"|Cannot find module|is not a (function|constructor)|is not defined|does not provide an export|error TS\d+"
-    r"|fixture '\w+' not found|Cannot resolve keyword|has already been declared"
-    r"|LoadError|uninitialized constant|wrong number of arguments|unknown keyword|undefined (local variable|method|function|reference|symbol)(?![^\n]* for nil)|Undefined symbols|Call to undefined"
-    r"|undeclared|implicit declaration|was not declared|no member|no matching function|too (few|many) arguments|not enough arguments|cannot be applied to"
-    r"|cannot find (symbol|name|type|value|function|method|module|package|macro|trait|struct|crate|'|`)|[Uu]nresolved reference|: undefined: |No(SuchMethod|SuchField|ClassDefFound)Error"
-    r"|error\[E\d+\]|error CS\d+|:\d+:\d+: (fatal )?error: |not in scope|[Uu]nbound (value|variable|module)|unknown (identifier|function|variable|symbol)|[Nn]o such (function|method|variable|symbol|table|column)"
-    r"|duplicate (symbol|class|definition)|multiple definition|redefinition of|[Rr]edeclar|linker command failed|collect2: error|could not compile|failed to compile|[Cc]ompilation (error|failed)|COMPILATION ERROR|[Bb]uild failed")
+    r"|fixture '\w+' not found|Cannot resolve keyword",                                               # Python
+    r"Cannot find module|is not a (function|constructor)|is not defined|does not provide an export|has already been declared|error TS\d+",      # JavaScript, TypeScript
+    r"LoadError|uninitialized constant|wrong number of arguments|unknown keyword|undefined (local variable|method)(?![^\n]* for nil)",      # Ruby
+    r"[Uu]ndefined (function|subroutine|reference|symbol)|Call to undefined|Can't locate |command not found|: \d+: [\w.-]+: not found|is not recognized as an",      # Perl, PHP, shells
+    r"undeclared|implicit declaration|was not declared|no member|no matching function|too (few|many) arguments|linker command failed|collect2: error"      # C, C++, Swift
+    r"|multiple definition|redefinition of|[Rr]edeclar|duplicate (symbol|class|definition)|unrecognized selector|:\d+:\d+: (fatal )?error: ",
+    r"cannot find (symbol|name|type|value|function|method|module|package|macro|trait|struct|crate|'|`)|[Uu]nresolved reference|cannot be applied to|: undefined: |not enough arguments",      # Java, Kotlin, Go, Rust
+    r"No(SuchMethod|SuchField|ClassDefFound)Error|MissingMethodException|error\[E\d+\]|error CS\d+|value \w+ is not a member of|isn't defined for the",      # and C#, Scala, Dart
+    r"not in scope|[Uu]nbound (value|variable|module)|attempt to call a nil|could not find function|UndefVarError|Unable to resolve symbol",      # Haskell, OCaml, Lua, R, Julia, Clojure
+    r"unknown (identifier|function|variable|symbol)|[Nn]o such (function|method|variable|symbol|table|column)|could not compile|failed to compile|[Cc]ompilation (error|failed)|COMPILATION ERROR|[Bb]uild failed")))
 NO_TEST = re.compile(r"\bRan 0 tests\b|\bno (matching )?tests? (cases? )?(were |was )?(ran|run|found|executed|to run|matches)|\b(running|executed) 0 tests\b|\bTests run: 0\b"
                      r"|\b0 (tests, |passed\b|passing\b|runs, |examples, )|\b(tests|pass) 0\b|\bTests:?\s+\d+ skipped(, \d+ total| \()", re.I)
 A_TEST_RAN = re.compile(r"\bRan [1-9]|\b[1-9]\d* (passed|passing|runs|examples|assertions)\b|\bpass [1-9]|\bexecuted [1-9]|\bTests run: [1-9]|\b[1-9]\d* tests?, ", re.I)
@@ -525,7 +528,7 @@ def _prove(repo, commit, named, command, seconds, links):
     if not code + rest:
         return _unsure("it changes nothing but tests, so there is no fix to take out")
     with _copy(repo, commit, [*links, *_libraries(repo, code + rest + [path for path, _ in named.values()])]) as copy:
-        return _judge(_Trial(repo, copy, command, seconds), commit, named, code, rest, kept)
+        return _judge(_Trial(repo, copy, command, seconds, _packages(copy, code + rest)), commit, named, code, rest, kept)
 
 
 def _judge(trial, commit, named, code, rest, kept):
@@ -569,6 +572,8 @@ def _red(trial, commit, named, code, rest, said):
     without = "without the change to %s" % _some(code)
     if MISSING.search(said):
         return _unsure("%s goes red %s, but perhaps only because something new is missing there, not because of the fault. It printed:%s" % (red, without, _end_of(said, MISSING)))
+    if not said.strip():
+        return _unsure("%s goes red %s, but it prints nothing, so nobody can see whether that is the fault" % (red, without))
     failed, also = trial.run(named[STILL])
     if failed and MISSING.search(also):
         return _unsure("%s cannot run %s. It printed:%s" % (still, without, _end_of(also, MISSING)))
@@ -585,7 +590,25 @@ def _red(trial, commit, named, code, rest, said):
     failed, again = trial.run(named[RED])
     if failed:
         return _unsure("%s stays red when the fix is back in, so something else turns it red, such as a file that an earlier run left behind. It printed:%s" % (red, _end_of(again)))
-    return [], [], ["proved: %s goes red %s, and %s stays green. Red looks like this:%s" % (red, without, still, _end_of(said, WHY, 0))]
+    which, idle = _which(trial, commit, named[RED], code)
+    return [], [], ["proved: %s goes red without the change to %s%s, and %s stays green. Red looks like this:%s" % (
+        red, _some(which), " (the change to %s makes no difference to it)" % _some(idle) if idle else "", still, _end_of(said, WHY, 0))]
+
+
+def _which(trial, commit, test, code):
+    """Takes out one changed file at a time, when there are only a few. -> (those that turn the test red, those that make no difference to it)"""
+    if not 1 < len(code) < 5:
+        return code, []
+    red, idle = [], []
+    for path in code:
+        trial.put([path], commit + "~1")
+        failed, said = trial.run(test)
+        if failed is False:
+            idle.append(path)
+        elif failed and not MISSING.search(said):
+            red.append(path)
+        trial.put([path], commit)
+    return (code, []) if len(idle) == len(code) else (red or [path for path in code if path not in idle], idle)       # all idle: only together they do it
 
 
 def _unsure(why):
@@ -602,6 +625,18 @@ def ran_nothing(said, command):
 
 def _some(paths, most=4):
     return ", ".join(paths[:most]) + (" and %d more" % (len(paths) - most) if len(paths) > most else "")
+
+
+def _packages(copy, paths):
+    """The folders in which Python finds the packages these files are in, such as backend/src."""
+    out = set()
+    for folder in {os.path.dirname(path) for path in paths if path.endswith(".py")}:
+        inside = folder
+        while inside and os.path.exists(os.path.join(copy, inside, "__init__.py")):
+            inside = os.path.dirname(inside)
+        if inside != folder:
+            out.add(os.path.join(copy, inside))
+    return sorted(out)
 
 
 def _libraries(repo, paths):
@@ -651,8 +686,9 @@ def _words(command, test):
 class _Trial:
     """The copy: files can be put back to how they were before the fix, and tests can run."""
 
-    def __init__(self, repo, copy, command, seconds):
+    def __init__(self, repo, copy, command, seconds, packages):
         self.repo, self.copy, self.command, self.seconds, self.ran = repo, copy, command, seconds, 0
+        self.packages = [os.path.join(copy, "src"), copy, *packages]
 
     def put(self, paths, version):
         """These files as they were in this version. One that was not there is taken away. No version: broken on purpose."""
@@ -675,7 +711,7 @@ class _Trial:
         args = _words(self.command, test)
         paths = [p.replace(self.repo, self.copy, 1) if p.startswith(self.repo) else p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",    # a kept .pyc could still hold the fix
-                   PYTHONPATH=os.pathsep.join([os.path.join(self.copy, "src"), self.copy, *paths]))      # before a project that is installed in place
+                   PYTHONPATH=os.pathsep.join([*self.packages, *paths]))      # before a project that is installed in place
         try:
             test_run = subprocess.Popen(args, cwd=self.copy, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         encoding="utf-8", errors="replace", start_new_session=True)
@@ -805,7 +841,7 @@ def look(given):
     if got:
         return show_fixes(got, others, bool(given.prove))
     print("who-sees-it: none of the %s between %s and %s says in its first line that it is a fix (fix, fixes, fixed, bugfix or hotfix at the start; "
-          "--word for your own) and changes more than documentation" % (_many(n, "commit"), given.base, given.tip))
+          "--word for your own) and changes more than documentation. Merge commits are not read" % (_many(n, "commit"), given.base, given.tip))
     return 0 if given.allow_none else 2
 
 

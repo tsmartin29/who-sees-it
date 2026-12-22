@@ -54,7 +54,7 @@ who-sees-it: 1 fix: 1 proved, 0 not proved, 0 could not be checked
 
 With `--prove`, the tool makes a second copy of the project and runs both tests there. Then it puts the old code back in the copy and runs them again. In the end it puts the fix back in, and the first test has to turn green again. There are three answers:
 
-- **proved:** the first test goes red with the old code, and the second stays green. The tool shows what red looked like, so you can see for yourself that the test met the fault and nothing else.
+- **proved:** the first test goes red with the old code, and the second stays green. The tool says which of the changed files made the difference, and shows what red looked like. So you can see for yourself that the test met the fault and nothing else.
 - **not proved:** the first test stays green with the old code. Or the second test was red before the fix too.
 - **could not tell:** something else may be the reason. The tool says what it saw, shows what the test printed, and does not blame the fix.
 
@@ -63,17 +63,18 @@ A test can be red for many reasons that have nothing to do with the fault. In th
 - A test is red even with the fix in, or stays red when the fix is back.
 - It calls something new that the old code does not have, or the old code cannot be built with it.
 - It goes red only when something other than the changed code is put back too: a new file, a data file, a helper that only tests use, or a build file with a list of tests.
-- The command runs no test with this name, or the test never reads the code in the copy.
+- It goes red without printing anything, so nobody can see why.
+- The command runs no test with this name, or the test never reads the code in the copy, for example because it runs an installed version. For Python, `PYTHONPATH=folder/with/the/code` in front of the command can help.
 - The fix and its test are in the same file, as is usual in Rust.
 
 Good to know:
 
 - Your own files are not touched, and no git hooks run in the copy.
 - The copy holds what is in git, plus links to `.venv`, `venv` and every `node_modules`, also one in a folder such as `frontend`. For anything else your tests need, such as a settings file, add `--link .env`.
-- For each fix it runs five or six times one test, never the whole suite. A test that fails now and then can still fool it.
+- It never runs the whole suite, only the two named tests, five to nine times for each fix. A test that fails now and then can still fool it.
 - In your test command, `{test}` stands for `tests/test_clock.py::test_midnight`. Other test runners may want `{file}` and `{name}`: `--prove "npx jest {file} -t {name}"`.
 - The command runs without a shell, so a commit message cannot smuggle one in.
-- A commit is a fix when its first line starts with fix, fixes, fixed, bugfix or hotfix, also after a word and a colon (`ui: fix ...`), and when it changes more than documentation. With `--word` you can use your own word. The tool says how many commits it did not count.
+- A commit is a fix when its first line starts with fix, fixes, fixed, bugfix or hotfix, also after a word and a colon (`ui: fix ...`), and when it changes more than documentation. With `--word` you can use your own word. Merge commits are not read, so the two names have to stand in the commit itself.
 - Without `--prove` it only checks that both tests are named and exist.
 
 Why this is worth asking: in 4,000 commits of Django, Home Assistant, Immich and Zulip, 1,038 say in their first line that they fix something, and change more than documentation. 434 of those change no test file. That does not say that they are wrong or were never tested. It says that the commit does not show it.
@@ -165,9 +166,12 @@ Ruff, Bandit, ESLint, tightdiff and sloplint check much more than error handlers
 
 ## Tried on open projects
 
-This is about the second check, for error handlers. The first one needs commits that name their tests, and these projects do not do that. I tried it on 28 small projects made for the purpose, in Python, JavaScript, Ruby, Perl, C, Rust and shell. In ten cases the "fix" changed only a comment, and none of the ten was called proved.
+**The first check** needs commits that name their two tests, and well-known projects do not do that. So two AI agents, one of which had never seen the tool, made 43 small projects to fool it, in Python, JavaScript, Ruby, Perl, C, Rust and shell:
 
-On December 22, 2026 the tool read 1,000 commits each of four well-known projects, with `--comments`, because they do not use `seen:` and `quiet:`.
+- In 22 of them the fix was real. 14 were proved, and for 8 the tool could not tell. It called none of them "not proved".
+- In 21 the "fix" repaired nothing: it changed only a comment, or the new test called something new. 17 were not called proved. Four were: in two the test hid the error message, one test failed every second time, and in one the only change that mattered was in a file with test data. The tool named that file.
+
+**The second check**, for error handlers, was tried on real changes. On December 22, 2026 the tool read 1,000 commits each of four well-known projects, with `--comments`, because they do not use `seen:` and `quiet:`.
 
 | | Files read | Already explained | Asked about | Worth asking | False alarm |
 |---|---|---|---|---|---|
@@ -199,4 +203,4 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 python3 -m unittest discover -s tests
 ```
 
-172 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+176 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.

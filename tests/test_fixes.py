@@ -275,10 +275,13 @@ class Prove(WithARepo):
                    "clock.test.ts:3:10 - error TS2305: Module '\"./clock\"' has no exported member 'at'.", "SyntaxError: Identifier 'at' has already been declared", "undefined method 'at' for an instance of Clock (NoMethodError)",
                    "uninitialized constant Clock (NameError)", "test.c:3:112: error: call to undeclared function 'at'", "Undefined symbols for architecture arm64:\n  \"_at\"", "undefined reference to `at'", "duplicate symbol '_late' in:",
                    "multiple definition of `late'", "error[E0425]: cannot find function `at` in module `clock`", "./clock_test.go:9:5: undefined: at", "ClockTest.java:7: error: cannot find symbol", "e: ClockTest.kt: (7, 5): Unresolved reference: at",
-                   "ClockTests.swift:7:9: error: cannot find 'at' in scope", "ClockTests.cs(7,5): error CS0117: 'Clock' does not contain a definition for 'At'", "Call to undefined function at()", "sqlite3.OperationalError: no such column: zone")
+                   "ClockTests.swift:7:9: error: cannot find 'at' in scope", "ClockTests.cs(7,5): error CS0117: 'Clock' does not contain a definition for 'At'", "Call to undefined function at()", "sqlite3.OperationalError: no such column: zone",
+                   "Undefined subroutine &Clock::at called at t/clock.t line 1.", "Can't locate object method \"at\" via package \"Clock\"", "run.sh: line 3: at_night: command not found", "tests/run.sh: 3: at_night: not found",
+                   "attempt to call a nil value (global 'at')", "error: value at is not a member of object Clock", "Error: The method 'at' isn't defined for the class 'Clock'.", "groovy.lang.MissingMethodException: No signature of method: Clock.at()",
+                   "could not find function \"at\"", "UndefVarError: `at` not defined", "Unable to resolve symbol: at in this context", "-[Clock at]: unrecognized selector sent to instance 0x0", "'at' is not recognized as an internal or external command")
         a_fault = ("AssertionError: 24 not found in [0]", "AttributeError: 'NoneType' object has no attribute 'hour'", "NoMethodError: undefined method 'upcase' for nil", "NoMethodError: undefined method `upcase' for nil:NilClass",
                    "TypeError: Cannot read properties of undefined (reading 'hour')", "expected undefined to equal 0", "clock_test.c:12: error: Failure!", "ClockTests.swift:12: error: -[ClockTests testMidnight] : XCTAssertEqual failed: (24) is not equal to (0)",
-                   "thread 'test_ten' panicked at src/lib.rs:5:9:\nassertion `left == right` failed", "Expected: 0\n  Actual: 24", "FileNotFoundError: [Errno 2] No such file or directory: '24:00.txt'", "404 page not found",
+                   "thread 'test_ten' panicked at src/lib.rs:5:9:\nassertion `left == right` failed", "Expected: 0\n  Actual: 24", "FileNotFoundError: [Errno 2] No such file or directory: '24:00.txt'", "404 page not found", "Error: user 7 not found", "AssertionError: 24 is not a member of [0]",
                    "org.junit.ComparisonFailure: expected:<0> but was:<24>", "--- FAIL: TestMidnight (0.00s)\n    clock_test.go:9: got 24, want 0", "not finished after 300 seconds")
         for said in missing + a_fault:
             with self.subTest(said=said):
@@ -348,6 +351,53 @@ class Prove(WithARepo):
         self.assertEqual(code, 0, said)
         self.assertIn("goes red without the change to hours.json", said)
 
+    def test_red_that_prints_nothing(self):
+        """Nobody can see then whether it was the fault. The test may even have thrown the reason away."""
+        self.repo.write("run.py", "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, *sys.argv[1:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))\n")
+        self.base = self.repo.commit("a quiet runner")
+        self.fix(RED, STILL)
+        code, said = self.check("--prove", sys.executable + " run.py {file} {name}")
+        self.assertEqual(code, 2, said)
+        self.assertIn("could not tell: tests/test_clock.py::Clock.test_midnight goes red without the change to clock.py, but it prints nothing", said)
+
+    def test_which_of_the_changed_files_made_the_difference(self):
+        hours = "import a, b\ndef hour(minutes):\n    return minutes // 60 %% %s\n"
+        for name, before, after, said_so in (
+                ("only a comment in clock.py", {"clock.py": FIX, "visits.py": "LATE = 1500\n"}, {"clock.py": FIX + "# midnight\n", "visits.py": "LATE = 1440\n"}, "visits.py (the change to clock.py makes no difference to it), and"),
+                ("a second file that was only tidied up", {"clock.py": BUG, "visits.py": "LATE  =  1440\n"}, {"clock.py": FIX, "visits.py": "LATE = 1440\n"}, "clock.py (the change to visits.py makes no difference to it), and"),
+                ("each of two is enough", {"clock.py": hours % "max(a.N, b.N)", "a.py": "N = 99\n", "b.py": "N = 98\n"}, {"clock.py": hours % "max(a.N, b.N)", "a.py": "N = 24\n", "b.py": "N = 24\n"}, "a.py, b.py, and"),
+                ("only both together", {"clock.py": hours % "min(a.N, b.N)", "a.py": "N = 99\n", "b.py": "N = 98\n"}, {"clock.py": hours % "min(a.N, b.N)", "a.py": "N = 24\n", "b.py": "N = 24\n"}, "a.py, b.py, and"),
+                ("one cannot run without the other", {"clock.py": BUG, "a.py": "M = 1\n"}, {"clock.py": "from a import N\n" + FIX.replace("24", "N"), "a.py": "N = 24\n"}, "clock.py, and")):
+            with self.subTest(name=name):
+                self.start_again()
+                for path, text in before.items():
+                    self.repo.write(path, text)
+                self.base = self.repo.commit("before")
+                for path, text in after.items():
+                    self.repo.write(path, text)
+                self.fix(RED, STILL, code=after["clock.py"], tests=TESTS.replace("clock.hour(1440)", "clock.hour(__import__('visits').LATE)") if "visits.py" in after else TESTS)
+                code, said = self.prove()
+                self.assertEqual(code, 0, said)
+                self.assertIn("goes red without the change to " + said_so, said)
+
+    def test_a_package_in_a_folder_that_is_installed_in_place(self):
+        self.repo.write("backend/src/clockpkg/__init__.py", "")
+        self.repo.write("backend/src/clockpkg/hours.py", BUG)
+        self.repo.write("backend/tests/test_clock.py", TESTS.replace("import clock", "import clockpkg.hours as clock").replace("sys.path.insert", "0 and sys.path.insert").replace("    def test_midnight", "    def not_yet"))
+        self.base = self.repo.commit("a backend")
+        site = os.path.join(self.repo.dir, "..", os.path.basename(self.repo.dir) + "-site")
+        os.makedirs(site)
+        self.addCleanup(shutil.rmtree, site)
+        with open(os.path.join(site, "sitecustomize.py"), "w") as f:
+            f.write("import sys\nsys.path.append(%r)\n" % os.path.join(self.repo.dir, "backend/src"))
+        os.environ["PYTHONPATH"] = site
+        self.addCleanup(os.environ.pop, "PYTHONPATH")
+        self.repo.write("backend/src/clockpkg/hours.py", FIX)
+        self.repo.write("backend/tests/test_clock.py", TESTS.replace("import clock", "import clockpkg.hours as clock").replace("sys.path.insert", "0 and sys.path.insert"))
+        self.repo.commit("fix: midnight\n\n" + RED.replace("tests/", "backend/tests/") + "\n" + STILL.replace("tests/", "backend/tests/"))
+        code, said = self.prove()
+        self.assertEqual(code, 0, said)
+
     def test_old_code_that_cannot_run_beside_the_new_files(self):
         self.repo.write("clock.py", FIX.replace("24", "int(open('hours.json').read())"))
         self.repo.write("hours.json", "25")
@@ -380,7 +430,7 @@ class Prove(WithARepo):
     def test_a_build_that_looks_at_whole_seconds(self):
         """As make does on a Mac: it builds again only when the source is newer by a second."""
         self.repo.write("build.py", "import os, shutil, sys, unittest\nif not os.path.exists('out/clock.py') or int(os.path.getmtime('clock.py')) > int(os.path.getmtime('out/clock.py')):\n"
-                                    "    os.makedirs('out', exist_ok=True); shutil.copyfile('clock.py', 'out/clock.py')\nsys.path.insert(0, 'out')\nimport clock\n"
+                                    "    os.makedirs('out', exist_ok=True); shutil.copyfile('clock.py', 'out/clock.py')\nsys.path.insert(0, 'out')\nimport clock\nprint(clock.hour(1440))\n"
                                     "sys.exit(clock.hour(1440) != 0 if 'midnight' in sys.argv[1] else clock.hour(720) != 12)\n")
         self.base = self.repo.commit("a build")
         self.fix(RED, STILL)
@@ -433,17 +483,31 @@ class Prove(WithARepo):
     def test_a_project_that_is_installed_in_place(self):
         """`pip install -e` leaves a line that points to the folder you work in. The copy has to come first, or the test runs your own code."""
         self.repo.write("src/clockpkg/__init__.py", BUG)
-        self.base = self.repo.commit("a package")
+        self.repo.write("src/oneclock.py", BUG)
+        self.base = self.repo.commit("a package and a single file")
         site = os.path.join(self.repo.dir, "..", os.path.basename(self.repo.dir) + "-site")
         os.makedirs(site)
         self.addCleanup(shutil.rmtree, site)
         with open(os.path.join(site, "sitecustomize.py"), "w") as f:
             f.write("import sys\nsys.path.append(%r)\n" % os.path.join(self.repo.dir, "src"))
-        self.repo.write("src/clockpkg/__init__.py", FIX)
-        self.repo.write("tests/test_clock.py", TESTS.replace("import clock", "import clockpkg as clock"))
-        self.repo.commit("fix: midnight\n\n" + RED + "\n" + STILL)
         os.environ["PYTHONPATH"] = site
         self.addCleanup(os.environ.pop, "PYTHONPATH")
+        for path, name in (("src/clockpkg/__init__.py", "clockpkg"), ("src/oneclock.py", "oneclock")):
+            with self.subTest(path=path):
+                self.repo.git("reset", "-q", "--hard", self.base)
+                self.repo.write(path, FIX)
+                self.repo.write("tests/test_clock.py", TESTS.replace("import clock", "import %s as clock" % name))
+                self.repo.commit("fix: midnight\n\n" + RED + "\n" + STILL)
+                code, said = self.prove()
+                self.assertEqual(code, 0, said)
+
+    def test_code_in_a_folder_named_checks(self):
+        """A file named check_clock.py may be a test. A folder named checks mostly is not."""
+        self.repo.write("checks/clock.py", BUG)
+        self.base = self.repo.commit("a check")
+        self.repo.write("checks/clock.py", FIX)
+        self.repo.write("tests/test_clock.py", TESTS.replace("import clock", "from checks import clock"))
+        self.repo.commit("fix: midnight\n\n" + RED + "\n" + STILL)
         code, said = self.prove()
         self.assertEqual(code, 0, said)
 
