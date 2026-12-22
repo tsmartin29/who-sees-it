@@ -46,7 +46,7 @@ class AFixNamesTwoTests(WithARepo):
         self.fix(RED, STILL)
         code, said = self.check()
         self.assertEqual(code, 0, said)
-        self.assertIn("1 fix: names both tests", said)
+        self.assertIn("1 fix: 1 names both tests, 0 do not\n", said)
 
     def test_none_named(self):
         commit = self.fix()
@@ -108,7 +108,7 @@ class AFixNamesTwoTests(WithARepo):
         self.fix()
         self.repo.write("clock.py", FIX + "\n")
         self.repo.commit("fix: the end of the file")
-        self.assertIn("2 fixes: 0 name both tests, 2 do not. 1 of all changes no test file", self.check()[1])
+        self.assertIn("2 fixes: 0 name both tests, 2 do not. 1 changes no test file\n", self.check()[1])
 
 
 class Prove(WithARepo):
@@ -120,12 +120,14 @@ class Prove(WithARepo):
         code, said = self.prove()
         self.assertEqual(code, 0, said)
         self.assertIn("proved: tests/test_clock.py::Clock.test_midnight goes red without the fix", said)
+        self.assertIn("1 fix: 1 proved, 0 not proved\n", said)
 
     def test_a_test_that_would_not_have_caught_it(self):
         self.fix(RED, STILL, tests=TESTS.replace("clock.hour(1440), 0", "clock.hour(60), 1"))
         code, said = self.prove()
         self.assertEqual(code, 1)
         self.assertIn("tests/test_clock.py::Clock.test_midnight stays green without the fix", said)
+        self.assertIn("1 fix: 0 proved, 1 not proved\n", said)
 
     def test_a_fix_that_does_not_fix_it(self):
         self.fix(RED, STILL, code=BUG + "\n")

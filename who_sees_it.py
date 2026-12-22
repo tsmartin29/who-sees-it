@@ -474,17 +474,17 @@ def show_changes(got):
     return 2 if got.unread else 1 if asked else 0
 
 
-def show_fixes(got):
+def show_fixes(got, proved=False):
     """Prints them. -> the exit code: 0 when every fix has its two tests (and is proved, when that was asked), else 1."""
     for fix in got:
         if fix.wrong or fix.proof:
             print("\n    ".join(["%s  %s" % (fix.commit[:9], fix.subject[:90])] + (fix.wrong or fix.proof)))
-    bad = [f for f in got if f.wrong]
-    if len(got) == 1 and not bad:
-        print("who-sees-it: 1 fix: names both tests")
-    else:
-        print("who-sees-it: %s%s: %d name both tests, %d do not. %d of all changes no test file" % (
-            len(got), " fix" if len(got) == 1 else " fixes", len(got) - len(bad), len(bad), sum(not f.tests for f in got)))
+    bad, bare = sum(bool(f.wrong) for f in got), sum(not f.tests for f in got)
+    good = len(got) - bad
+    print("who-sees-it: %d fix%s: %s%s" % (
+        len(got), "" if len(got) == 1 else "es",
+        "%d proved, %d not proved" % (good, bad) if proved else "%d name%s both tests, %d do not" % (good, "s" if good == 1 else "", bad),
+        ". %d change%s no test file" % (bare, "s" if bare == 1 else "") if bare else ""))
     return 1 if bad else 0
 
 
@@ -505,7 +505,7 @@ def main(argv=None):
     given = ask.parse_args(argv)
     try:
         if given.what == "fixes":
-            return show_fixes(fixes(".", given.base, given.tip, given.word, given.prove, given.seconds))
+            return show_fixes(fixes(".", given.base, given.tip, given.word, given.prove, given.seconds), bool(given.prove))
         return show_changes(changes(".", given.base, given.tip, given.strict, given.tests))
     except GitError as e:
         print("who-sees-it: git says: %s" % e, file=sys.stderr)
