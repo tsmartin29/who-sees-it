@@ -1,6 +1,6 @@
 # who-sees-it
 
-Two questions about a change: would its test have caught the fault, and who sees it when this fails?
+Two questions about a change. Would the test of this fix have caught the fault? And if something new fails, who finds out?
 
 A fix comes with a test, and the test is green. That proves little, because the test may have been green while the fault was still there. The way to find out is to take the fix out again and look.
 
@@ -9,13 +9,23 @@ who-sees-it reads **one change**, such as a branch or a pull request, and asks:
 1. **For a fix:** does its test really see the fault? The tool takes the fix out in a copy and runs the test again. It has to go red.
 2. **For a new error handler:** if this fails, does anybody find out? If not, show the failure, or write one sentence that says why that is fine.
 
-It is one file for Python 3.9 or newer, with nothing to install. The first check works with any test command. The second reads Python, JavaScript and TypeScript.
-
 Made by Tommy Martin.
+
+## Get it
+
+It is one file, for Python 3.9 or newer, with nothing to install:
+
+```bash
+curl -O https://raw.githubusercontent.com/tsmartin29/who-sees-it/main/who_sees_it.py
+```
+
+Put the file anywhere and run it inside your project, which has to be in git. In the commands below, `main` is the branch your change started from. **Commit your change first:** the tool reads commits, not files that are still open.
+
+The first check works with any test command. The second reads Python, JavaScript and TypeScript.
 
 ## A fix and its two tests
 
-A fix names two tests in its commit message:
+A fix names two tests in its commit message. The first one saw the fault. The second one covers something the fix could have broken.
 
 ```
 fix: midnight is hour 0, not 24
@@ -24,23 +34,27 @@ Red-without-fix: tests/test_clock.py::test_midnight
 Still-works: tests/test_clock.py::test_noon
 ```
 
-The first one saw the fault. The second one covers something the fix could have broken. Fixes that only change documentation are not asked.
-
 ```
-$ python3 who_sees_it.py fixes main --prove "python -m pytest -q {test}"
+$ python3 who_sees_it.py fixes main --prove "python3 -m pytest -q {test}"
 5d1c0e2ab  fix: midnight is hour 0, not 24
-    tests/test_clock.py::test_midnight stays green without the fix, so it never saw the fault
-who-sees-it: 1 fix: 0 proved, 1 not proved
+    not proved: tests/test_clock.py::test_midnight stays green without the fix
+who-sees-it: 1 fix: 0 proved, 1 not proved, 0 could not be checked
 ```
 
-`--prove` makes a second copy of the project, runs both tests, puts the old code back in the copy and runs them again. It reports a fix when:
+With `--prove`, the tool makes a second copy of the project and runs both tests there. Then it puts the old code back in the copy and runs them again. There are three answers:
 
-- the first test stays green without the fix;
-- the first test is red only because it calls something the fix added, so it never saw the fault;
-- either test is red with the fix in;
-- the second test was red before the fix too.
+- **proved:** the first test goes red without the fix, and the second stays green.
+- **not proved:** the first test stays green without the fix. Or it is red only because it calls something the fix added. Or the second test was red before the fix too.
+- **could not tell:** a test is red even with the fix in, or it never reads the code in the copy. Then the tool shows what the test printed. It does not blame the fix.
 
-Your own files are not touched. The command runs without a shell, so a commit message cannot smuggle one in. For other test runners use `{file}` and `{name}`: `--prove "npx jest {file} -t {name}"`.
+Good to know:
+
+- Your own files are not touched.
+- The copy holds what is in git, plus a link to `node_modules`, `.venv` and `venv`. For anything else your tests need, such as a settings file, add `--link .env`.
+- In your test command, `{test}` stands for `tests/test_clock.py::test_midnight`. Other test runners may want `{file}` and `{name}`: `--prove "npx jest {file} -t {name}"`.
+- The command runs without a shell, so a commit message cannot smuggle one in.
+- A commit is a fix when its first line starts with fix, fixes, fixed, bugfix or hotfix, also after a word and a colon (`ui: fix ...`), and when it changes more than documentation. With `--word` you can use your own word. The tool says how many commits it did not count.
+- Without `--prove` it only checks that both tests are named and exist.
 
 Why this is worth asking: in 4,000 commits of Django, Home Assistant, Immich and Zulip, 1,038 say in their first line that they fix something, and change more than documentation. 434 of those change no test file. That does not say that they are wrong or were never tested. It says that the commit does not show it.
 
@@ -66,39 +80,59 @@ Make the failure visible, or write in the handler who sees it, or why nobody nee
     quiet: only the hint is missing, the button still works
 ```
 
-A shop with no prices now looks the same as a shop that could not load them. Either show the difference, or say where it shows:
+A shop with no prices now looks the same as a shop that could not load them. Show the difference, or say where it shows:
 
 ```python
     except Exception:  # seen: the page says "Prices are not loading"
         return []
 ```
 
-The check passes, and it prints that sentence for whoever reviews the change. One word such as `quiet: ok` is not enough. Exit code 0 means nothing is hidden, 1 means something is, 2 means a file could not be read.
+Now the check passes, and it prints that sentence for whoever reviews the change. A reason starts with `seen:` or `quiet:` and has at least three words.
 
-| Asked about | Left alone |
+It asks about a handler that does nothing but this:
+
+- `pass`, `continue`, `break`, or an empty `catch {}`
+- return or set an empty value: `return None`, `return []`, `return false`, `rows = []`
+- write a debug or info line, or `console.log`
+- `with suppress(Exception):`, or `.catch(() => {})` on a promise
+
+It leaves a handler alone when one of these is true:
+
+- The error is raised again, or a message or a variable is returned.
+- It writes a log line at warning level or higher, or it uses Python's `print`.
+- It calls anything else, such as `show(error)`.
+- The name of the error says what was expected, such as `KeyError` or `FileNotFoundError`.
+- Only cleaning up failed, such as `close()` or `unlink()`.
+- In JavaScript, the `try` only parses a text, such as `JSON.parse(t)` or `new URL(u)`.
+
+Only handlers with a new or changed line are read, so an old project can start today. Test files are skipped unless you add `--tests`. Code in folders such as `vendor` and `node_modules` is never read. `--strict` asks in the last three cases too, and treats every log line as unseen. `--comments` accepts any comment of four words or more as a reason, for a project that does not use `seen:` and `quiet:` yet.
+
+## What the exit code means
+
+| | |
 |---|---|
-| `pass`, `continue`, `break`, an empty `catch {}` | the error is raised again |
-| `return None`, `return []`, `return false`, `rows = []` | a log line at warning level or higher, or `print` |
-| only a debug or info line | any other call, such as `show(error)` |
-| `with suppress(Exception):` | a message or a variable is returned |
-| `.catch(() => {})` on a promise | narrow errors such as `KeyError` or `FileNotFoundError`, whose name says what was expected |
-| | only cleaning up failed, such as `close()` or `unlink()` |
-| | in JavaScript, all that was tried is reading a text: `JSON.parse(t)`, `new URL(u)` |
-
-`--strict` asks about narrow errors, clean-up and parsing too, and counts no log line as seen. `--comments` takes any comment of four words or more for a reason, for a project that does not use the two words yet. Test files are skipped unless you add `--tests`, and code in folders such as `vendor` and `node_modules` is never read. Only handlers with a new or changed line are read, so an old project can start today.
+| 0 | All is well. |
+| 1 | A fix is not proved, or a failure is hidden. |
+| 2 | The tool could not look: nothing is committed, no commit is a fix, a file could not be read, or a test could not run. |
 
 ## On a pull request
+
+With `who_sees_it.py` in the top folder of your project:
 
 ```yaml
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0
-- run: |
-    python3 who_sees_it.py fixes "origin/$BASE" --prove "python -m pytest -q {test}"
-    python3 who_sees_it.py catches "origin/$BASE"
+- run: python3 who_sees_it.py catches "origin/$BASE"
+  env:
+    BASE: ${{ github.base_ref }}
+- run: python3 who_sees_it.py fixes "origin/$BASE" --allow-none --prove "python3 -m pytest -q {test}"
+  if: always()
   env:
     BASE: ${{ github.base_ref }}
 ```
+
+`--allow-none` is for pull requests without a fix, and `if: always()` runs the second check even when the first one fails. Install what your tests need before these steps.
 
 ## What is different
 
@@ -107,13 +141,13 @@ The check passes, and it prints that sentence for whoever reviews the change. On
 - [ESLint](https://eslint.org/docs/latest/rules/no-empty) finds empty blocks in JavaScript, and accepts any comment in them.
 - [tightdiff](https://github.com/majidbilal/tightdiff) and [sloplint](https://www.npmjs.com/package/@dannote/sloplint) look for traces that AI agents leave in code, empty handlers among them.
 
-The last three groups look at much more than error handlers. Keep using them. What I did not find in December 2026 is one small tool that proves a fix in any project with a test command, and one that asks for the reason in words and shows it to the reviewer.
+Ruff, Bandit, ESLint, tightdiff and sloplint check much more than error handlers. Keep using them. In December 2026 I did not find a small tool that proves a fix in any project with a test command, or one that asks for the reason in words and shows it to the reviewer.
 
 ## Tried on open projects
 
-This is the second check, for error handlers. The first one needs commits that name their tests, and these projects do not do that.
+This is about the second check, for error handlers. The first one needs commits that name their tests, and these projects do not do that.
 
-On December 22, 2026 the tool read 1,000 commits each of four well-known projects, with `--comments`, because they do not use the two words:
+On December 22, 2026 the tool read 1,000 commits each of four well-known projects, with `--comments`, because they do not use `seen:` and `quiet:`.
 
 | | Files read | Already explained | Asked about | Worth asking | False alarm |
 |---|---|---|---|---|---|
@@ -125,7 +159,7 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 
 - **Three of four questions were false alarms.** There were few of them: one question in 200 commits.
 - **What the five have in common:** something failed, and the code went on as if there was nothing to find. In one, a search of the network that failed looks the same as a search that found nothing. Only a debug line tells them apart.
-- **None of the five is an empty handler or one that catches everything**, so the rules for those let them pass.
+- **None of the five is an empty handler or one that catches all errors.** The rules of Ruff, Bandit and ESLint named above say nothing about such handlers.
 - **One of the 13 explanations was accepted wrongly.** The comment beside it was about something else.
 
 [Every one of the 33 is listed](proof/open-projects.md) with its verdict and a link to the code. The verdicts are those of an AI agent, Claude, that read each one. The rules were tuned on 1,000 newer commits of the same projects, which are not counted here, and were not changed afterward.
@@ -134,9 +168,9 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 
 - It reads how code is written, not what it does. `report(error)` counts as telling somebody, whether it does or not.
 - A reason can be wrong. It is there for a person to read.
-- JavaScript is read by a small scanner, not a full parser. Page templates such as `.vue` and `.svelte` are not read.
+- JavaScript is read by a small scanner, not a full parser. It does not see `.then(ok, () => {})`, and it does not read page templates such as `.vue` and `.svelte`.
 - Python is read by the Python that runs the tool, so use one at least as new as your code.
-- "Red only because something new is missing" is recognized by the usual error messages of Python and JavaScript. Other languages need a person to look.
+- "Red only because something new is missing" is recognized by the usual error messages of Python and JavaScript. For other languages, look yourself.
 - `--prove` runs your tests. Use it on code you would run anyway.
 
 ## Tests
@@ -145,4 +179,4 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 python3 -m unittest discover -s tests
 ```
 
-133 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+149 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
