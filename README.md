@@ -166,7 +166,7 @@ Ruff, Bandit, ESLint, tightdiff and sloplint check much more than error handlers
 
 ## Tried on open projects
 
-**The first check** needs commits that name their two tests, and well-known projects do not do that. So two AI agents, one of which had never seen the tool, made 43 small projects to fool it, in Python, JavaScript, Ruby, Perl, C, Rust and shell:
+**The first check** needs commits that name their two tests, and the projects below do not do that. So two AI agents, one of which had never seen the tool, made 43 small projects to fool it, in Python, JavaScript, Ruby, Perl, C, Rust and shell:
 
 - In 22 of them the fix was real. 14 were proved, and for 8 the tool could not tell. It called none of them "not proved".
 - In 21 the "fix" repaired nothing: it changed only a comment, or the new test called something new. 17 were not called proved. Four were: in two the test hid the error message, one test failed every second time, and in one the only change that mattered was in a file with test data. The tool named that file.
