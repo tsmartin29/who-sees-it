@@ -29,7 +29,7 @@ The first one saw the fault. The second one covers something the fix could have 
 ```
 $ python3 who_sees_it.py fixes main --prove "python -m pytest -q {test}"
 5d1c0e2ab  fix: midnight is hour 0, not 24
-    tests/test_clock.py::test_midnight stays green without the fix, so it would not have caught the fault
+    tests/test_clock.py::test_midnight stays green without the fix, so it never saw the fault
 who-sees-it: 1 fix: 0 proved, 1 not proved
 ```
 
@@ -128,7 +128,7 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 - **None of the five is an empty handler or one that catches everything**, so the rules for those let them pass.
 - **One of the 13 explanations was accepted wrongly.** The comment beside it was about something else.
 
-[Every one of the 33 is listed](proof/open-projects.md) with its verdict and a link to the code. The verdicts are those of an AI agent, Claude, that read each one. The rules were tuned on 1,000 newer commits of the same projects, which are not counted here, and were not changed afterwards.
+[Every one of the 33 is listed](proof/open-projects.md) with its verdict and a link to the code. The verdicts are those of an AI agent, Claude, that read each one. The rules were tuned on 1,000 newer commits of the same projects, which are not counted here, and were not changed afterward.
 
 ## Limits
 
@@ -136,7 +136,7 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 - A reason can be wrong. It is there for a person to read.
 - JavaScript is read by a small scanner, not a full parser. Page templates such as `.vue` and `.svelte` are not read.
 - Python is read by the Python that runs the tool, so use one at least as new as your code.
-- "Red only because something new is missing" is recognised by the usual error messages of Python and JavaScript. Other languages need a person to look.
+- "Red only because something new is missing" is recognized by the usual error messages of Python and JavaScript. Other languages need a person to look.
 - `--prove` runs your tests. Use it on code you would run anyway.
 
 ## Tests

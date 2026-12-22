@@ -484,7 +484,7 @@ def _prove(repo, commit, named, command, seconds):
                 git(copy, "checkout", "-q", commit + "~1", "--", path)
         failed, said = _run(copy, command, named[RED], seconds)
         if not failed:
-            wrong.append("%s stays green without the fix, so it would not have caught the fault" % red)
+            wrong.append("%s stays green without the fix, so it never saw the fault" % red)
         elif MISSING.search(said):
             wrong.append("%s is red only because something new is missing without the fix, so it never saw the fault" % red)
         if _run(copy, command, named[STILL], seconds)[0]:
@@ -494,7 +494,7 @@ def _prove(repo, commit, named, command, seconds):
 
 @contextlib.contextmanager
 def _copy(repo, commit):
-    """A second working folder at this commit, away from the one you work in, and gone afterwards."""
+    """A second working folder at this commit, away from the one you work in, and gone afterward."""
     home = tempfile.mkdtemp(prefix="who-sees-it-")
     copy = os.path.join(home, "copy")
     try:
