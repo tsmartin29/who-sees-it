@@ -258,6 +258,32 @@ class Prove(WithARepo):
                 self.assertEqual(code, 2, said)
                 self.assertIn("could not tell: tests/test_clock.py::Clock.test_midnight goes red only when %s is as it was before" % path, said)
 
+    def test_a_helper_that_only_tests_use(self):
+        """The new test needs the new helper. That says nothing about the comment in clock.py."""
+        for path in ("Clock.Tests/helper.py", "integration-tests/helper.py", "ClockUITests/helper.py", "tools/mocks/helper.py", "fake_clock.py", "ClockMock.py", "src/__mocks__/helper.py"):
+            with self.subTest(path=path):
+                self.start_again()
+                self.comment_only(tests=TESTS.replace("clock.hour(1440)", "clock.hour(int(open(%r).read()))" % path), before=[(path, "1500")], after=[(path, "1440")])
+                code, said = self.prove()
+                self.assertEqual(code, 2, said)
+                self.assertIn("goes red only when %s is as it was before too" % path, said)
+
+    def test_messages_that_something_is_missing_or_cannot_be_built(self):
+        missing = ("ImportError: cannot import name 'at' from 'clock'", "AttributeError: module 'clock' has no attribute 'at'", "AttributeError: 'Clock' object has no attribute 'at'",
+                   "AttributeError: <module 'clock' from 'clock.py'> does not have the attribute 'at'", "TypeError: hour() got an unexpected keyword argument 'zone'", "TypeError: hour() takes 1 positional argument but 2 were given",
+                   "E       fixture 'late_clock' not found", "TypeError: clock.at is not a function", "ReferenceError: at is not defined", "SyntaxError: The requested module './clock.js' does not provide an export named 'at'",
+                   "clock.test.ts:3:10 - error TS2305: Module '\"./clock\"' has no exported member 'at'.", "SyntaxError: Identifier 'at' has already been declared", "undefined method 'at' for an instance of Clock (NoMethodError)",
+                   "uninitialized constant Clock (NameError)", "test.c:3:112: error: call to undeclared function 'at'", "Undefined symbols for architecture arm64:\n  \"_at\"", "undefined reference to `at'", "duplicate symbol '_late' in:",
+                   "multiple definition of `late'", "error[E0425]: cannot find function `at` in module `clock`", "./clock_test.go:9:5: undefined: at", "ClockTest.java:7: error: cannot find symbol", "e: ClockTest.kt: (7, 5): Unresolved reference: at",
+                   "ClockTests.swift:7:9: error: cannot find 'at' in scope", "ClockTests.cs(7,5): error CS0117: 'Clock' does not contain a definition for 'At'", "Call to undefined function at()", "sqlite3.OperationalError: no such column: zone")
+        a_fault = ("AssertionError: 24 not found in [0]", "AttributeError: 'NoneType' object has no attribute 'hour'", "NoMethodError: undefined method 'upcase' for nil", "NoMethodError: undefined method `upcase' for nil:NilClass",
+                   "TypeError: Cannot read properties of undefined (reading 'hour')", "expected undefined to equal 0", "clock_test.c:12: error: Failure!", "ClockTests.swift:12: error: -[ClockTests testMidnight] : XCTAssertEqual failed: (24) is not equal to (0)",
+                   "thread 'test_ten' panicked at src/lib.rs:5:9:\nassertion `left == right` failed", "Expected: 0\n  Actual: 24", "FileNotFoundError: [Errno 2] No such file or directory: '24:00.txt'", "404 page not found",
+                   "org.junit.ComparisonFailure: expected:<0> but was:<24>", "--- FAIL: TestMidnight (0.00s)\n    clock_test.go:9: got 24, want 0", "not finished after 300 seconds")
+        for said in missing + a_fault:
+            with self.subTest(said=said):
+                self.assertEqual(bool(who_sees_it.MISSING.search(said)), said in missing)
+
     def test_red_because_a_new_file_is_gone_is_no_proof(self):
         """The new file may be the fix, or it may only be something the test reads."""
         for path, text, tests in (("data/midnight.txt", "1440", TESTS.replace("clock.hour(1440)", "clock.hour(int(open('data/midnight.txt').read()))")),

@@ -62,7 +62,7 @@ A test can be red for many reasons that have nothing to do with the fault. In th
 
 - A test is red even with the fix in, or stays red when the fix is back.
 - It calls something new that the old code does not have, or the old code cannot be built with it.
-- It goes red only when something other than the changed code is put back too: a new file, a data file, or a build file with a list of tests.
+- It goes red only when something other than the changed code is put back too: a new file, a data file, a helper that only tests use, or a build file with a list of tests.
 - The command runs no test with this name, or the test never reads the code in the copy.
 - The fix and its test are in the same file, as is usual in Rust.
 
@@ -199,4 +199,4 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 python3 -m unittest discover -s tests
 ```
 
-170 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+172 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.

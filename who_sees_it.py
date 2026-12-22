@@ -417,8 +417,9 @@ def _added_lines(repo, base, tip):
 
 RED, STILL = "Red-without-fix", "Still-works"
 FIX = r"([\w ./-]{1,30}: )?(bug ?fix|hot ?fix|fix(es|ed)?)\b(?!-)"
-# For --prove. A file with such a name is a test or a list of tests.
-A_TEST = re.compile(r"(?:(?:^|[^A-Za-z])(?:tests?|specs?|checks?|e2e)|Tests?|Specs?|Checks?)(?![a-z])")
+# For --prove. A file with such a name, or in such a folder, belongs to the tests: a test, a list of tests, or something only tests use.
+A_TEST = re.compile(r"(?:(?:^|[^A-Za-z])(?:tests?|testdata|specs?|e2e|mocks?|fakes?|stubs?|fixtures?)|Tests?|Specs?|Mocks?|Fakes?|Stubs?)(?![a-z])"
+                    r"|(?:(?:^|[^A-Za-z])checks?|Checks?)(?![a-z])[^/]*$")
 # These say how a project is built, and often which tests there are.
 BUILDS = re.compile(r"(^|/)([A-Z][^/.]*|makefile|CMakeLists\.txt|(package(-lock)?|composer|tsconfig[\w.-]*)\.json|pom\.xml|setup\.(py|cfg)|pyproject\.toml|(pytest|tox)\.ini|noxfile\.py"
                     r"|Cargo\.toml|go\.(mod|sum)|mix\.exs|Package\.swift|meson\.build|pubspec\.yaml|build\.(sbt|xml|zig)|\.[^/]+)$"
@@ -429,11 +430,12 @@ DATA = re.compile(r"\.(json[5c]?|ya?ml|toml|ini|cfg|conf|properties|env|xml|svg|
 MISSING = re.compile(
     r"ImportError|ModuleNotFoundError|NameError|AttributeError: (module|type object|<|'(?!NoneType)\w+' object)|unexpected keyword argument|positional arguments? but|missing \d+ required"
     r"|Cannot find module|is not a (function|constructor)|is not defined|does not provide an export|error TS\d+"
+    r"|fixture '\w+' not found|Cannot resolve keyword|has already been declared"
     r"|LoadError|uninitialized constant|wrong number of arguments|unknown keyword|undefined (local variable|method|function|reference|symbol)(?![^\n]* for nil)|Undefined symbols|Call to undefined"
     r"|undeclared|implicit declaration|was not declared|no member|no matching function|too (few|many) arguments|not enough arguments|cannot be applied to"
     r"|cannot find (symbol|name|type|value|function|method|module|package|macro|trait|struct|crate|'|`)|[Uu]nresolved reference|: undefined: |No(SuchMethod|SuchField|ClassDefFound)Error"
-    r"|error\[E\d+\]|error CS\d+|:\d+:\d+: (fatal )?error: |not in scope|[Uu]nbound (value|variable|module)|unknown (identifier|function|variable|symbol)|no such (function|method|variable|symbol)"
-    r"|could not compile|failed to compile|[Cc]ompilation (error|failed)|COMPILATION ERROR|[Bb]uild failed")
+    r"|error\[E\d+\]|error CS\d+|:\d+:\d+: (fatal )?error: |not in scope|[Uu]nbound (value|variable|module)|unknown (identifier|function|variable|symbol)|[Nn]o such (function|method|variable|symbol|table|column)"
+    r"|duplicate (symbol|class|definition)|multiple definition|redefinition of|[Rr]edeclar|linker command failed|collect2: error|could not compile|failed to compile|[Cc]ompilation (error|failed)|COMPILATION ERROR|[Bb]uild failed")
 NO_TEST = re.compile(r"\bRan 0 tests\b|\bno (matching )?tests? (cases? )?(were |was )?(ran|run|found|executed|to run|matches)|\b(running|executed) 0 tests\b|\bTests run: 0\b"
                      r"|\b0 (tests, |passed\b|passing\b|runs, |examples, )|\b(tests|pass) 0\b|\bTests:?\s+\d+ skipped(, \d+ total| \()", re.I)
 A_TEST_RAN = re.compile(r"\bRan [1-9]|\b[1-9]\d* (passed|passing|runs|examples|assertions)\b|\bpass [1-9]|\bexecuted [1-9]|\bTests run: [1-9]|\b[1-9]\d* tests?, ", re.I)
@@ -505,7 +507,7 @@ def _parts(repo, commit, holds):
     A file that holds a named test is never taken out: the test would be red because it is gone. Neither are other tests."""
     code, data, rest, kept = [], [], [], []
     for how, path in _touched(repo, commit):
-        a_test = TESTS.search(path) or A_TEST.search(os.path.basename(path))
+        a_test = TESTS.search(path) or A_TEST.search(path)
         if path in holds:
             kept += [] if a_test else [path]
         elif not TESTS.search(path):
