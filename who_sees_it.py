@@ -9,9 +9,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tokenize
 from collections import namedtuple
 
@@ -415,7 +417,27 @@ def _added_lines(repo, base, tip):
 
 RED, STILL = "Red-without-fix", "Still-works"
 FIX = r"([\w ./-]{1,30}: )?(bug ?fix|hot ?fix|fix(es|ed)?)\b(?!-)"
-MISSING = re.compile(r"ImportError|ModuleNotFoundError|NameError|AttributeError: (module|type object)|Cannot find module|is not a function|is not defined")
+# For --prove. A file with such a name is a test or a list of tests.
+A_TEST = re.compile(r"(?:(?:^|[^A-Za-z])(?:tests?|specs?|checks?|e2e)|Tests?|Specs?|Checks?)(?![a-z])")
+# These say how a project is built, and often which tests there are.
+BUILDS = re.compile(r"(^|/)([A-Z][^/.]*|makefile|CMakeLists\.txt|(package(-lock)?|composer|tsconfig[\w.-]*)\.json|pom\.xml|setup\.(py|cfg)|pyproject\.toml|(pytest|tox)\.ini|noxfile\.py"
+                    r"|Cargo\.toml|go\.(mod|sum)|mix\.exs|Package\.swift|meson\.build|pubspec\.yaml|build\.(sbt|xml|zig)|\.[^/]+)$"
+                    r"|\.(mk|am|cmake|gradle|gradle\.kts|bzl|bazel|lock|\w+proj|sln|props|targets|gemspec|cabal)$|[.-](config|conf|setup)\.\w+$")
+DATA = re.compile(r"\.(json[5c]?|ya?ml|toml|ini|cfg|conf|properties|env|xml|svg|csv|tsv|txt|md|mdx|rst|adoc|po|pot|mo|strings|resx|xliff?|arb|ftl|list|dat|data|bin|db|sqlite3?"
+                  r"|snap|golden|expected|out|log|key|pem|crt|png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|wav|mp3|mp4|woff2?|ttf)$", re.I)
+# What a test prints when it calls something that is not there, or cannot be built. Red then says nothing about the fault.
+MISSING = re.compile(
+    r"ImportError|ModuleNotFoundError|NameError|AttributeError: (module|type object|<|'(?!NoneType)\w+' object)|unexpected keyword argument|positional arguments? but|missing \d+ required"
+    r"|Cannot find module|is not a (function|constructor)|is not defined|does not provide an export|error TS\d+"
+    r"|LoadError|uninitialized constant|wrong number of arguments|unknown keyword|undefined (local variable|method|function|reference|symbol)(?![^\n]* for nil)|Undefined symbols|Call to undefined"
+    r"|undeclared|implicit declaration|was not declared|no member|no matching function|too (few|many) arguments|not enough arguments|cannot be applied to"
+    r"|cannot find (symbol|name|type|value|function|method|module|package|macro|trait|struct|crate|'|`)|[Uu]nresolved reference|: undefined: |No(SuchMethod|SuchField|ClassDefFound)Error"
+    r"|error\[E\d+\]|error CS\d+|:\d+:\d+: (fatal )?error: |not in scope|[Uu]nbound (value|variable|module)|unknown (identifier|function|variable|symbol)|no such (function|method|variable|symbol)"
+    r"|could not compile|failed to compile|[Cc]ompilation (error|failed)|COMPILATION ERROR|[Bb]uild failed")
+NO_TEST = re.compile(r"\bRan 0 tests\b|\bno (matching )?tests? (cases? )?(were |was )?(ran|run|found|executed|to run|matches)|\b(running|executed) 0 tests\b|\bTests run: 0\b"
+                     r"|\b0 (tests, |passed\b|passing\b|runs, |examples, )|\b(tests|pass) 0\b|\bTests:?\s+\d+ skipped(, \d+ total| \()", re.I)
+A_TEST_RAN = re.compile(r"\bRan [1-9]|\b[1-9]\d* (passed|passing|runs|examples|assertions)\b|\bpass [1-9]|\bexecuted [1-9]|\bTests run: [1-9]|\b[1-9]\d* tests?, ", re.I)
+WHY = re.compile(r"assert|expect|actual|panicked|error|exception|!=|left:|right:", re.I)
 BROKEN = "who-sees-it broke this file on purpose (((\n"
 
 Fix = namedtuple("Fix", "commit subject wrong unsure proof tests")      # wrong, unsure, proof: lines to print. tests: it changes a test file
@@ -439,10 +461,10 @@ def fixes(repo, base, tip="HEAD", word=FIX, command=None, seconds=300, links=())
             others += 1
         elif not all(TEXTS.search(p) for _, p in _touched(repo, commit) or [("M", "")]):
             named, wrong = _named(repo, commit, body)
-            unsure = proof = []
+            holds, unsure, proof = {path for path, _ in named.values()}, [], []
             if command and not wrong:
                 wrong, unsure, proof = _prove(repo, commit, named, command, seconds, links)
-            out.append(Fix(commit, subject, wrong, unsure, proof, any(TESTS.search(p) for _, p in _touched(repo, commit))))
+            out.append(Fix(commit, subject, wrong, unsure, proof, any(p in holds or TESTS.search(p) for _, p in _touched(repo, commit))))
     return out, others
 
 
@@ -450,7 +472,7 @@ def _named(repo, commit, body):
     """-> ({RED: (file, name), STILL: (file, name)}, what is wrong with them)"""
     named, wrong = {}, []
     for what in (RED, STILL):
-        m = re.search(r"^%s:\s*(\S+?)::(.+?)\s*$" % what, body, re.M)
+        m = re.search(r"^[ \t]*(?:[*-][ \t]+)?%s:[ \t]*(.+?)::(.+?)[ \t\r]*$" % what, body, re.M | re.I)
         if not m:
             wrong.append('no line "%s: path/to/test::name"' % what)
         elif not _is_there(repo, commit, *m.groups()):
@@ -478,56 +500,134 @@ def _touched(repo, commit):
     return list(zip(parts[::2], parts[1::2]))
 
 
+def _parts(repo, commit, holds):
+    """-> (the code it changes, what else could turn a test red when it is taken out, files with a named test in them that may be code as well)
+    A file that holds a named test is never taken out: the test would be red because it is gone. Neither are other tests."""
+    code, data, rest, kept = [], [], [], []
+    for how, path in _touched(repo, commit):
+        a_test = TESTS.search(path) or A_TEST.search(os.path.basename(path))
+        if path in holds:
+            kept += [] if a_test else [path]
+        elif not TESTS.search(path):
+            (rest if how == "A" or a_test or BUILDS.search(path) else data if DATA.search(path) else code).append(path)
+    return (code, data + rest, kept) if code else (data, rest, kept)       # without code, the fix can only be in the data
+
+
 def _prove(repo, commit, named, command, seconds, links):
-    """Runs both tests as they are, takes the fix out in a copy, and runs them again. -> (what is wrong, what it cannot tell, what is proved)"""
-    code = [(how, path) for how, path in _touched(repo, commit) if not TESTS.search(path)]
-    if not code:
-        return ["not proved: it changes nothing but tests, so there is no fix to take out"], [], []
+    """Takes the fix out in a copy and looks whether its test notices. -> (what is wrong, what it cannot tell, what is proved)"""
+    code, rest, kept = _parts(repo, commit, {path for path, _ in named.values()})
     if _words(command, named[RED]) == _words(command, named[STILL]):
-        return [], ["could not tell: the command is the same for both tests. It needs {test}, or {file} and {name}"], []
+        return _unsure("the command is the same for both tests. It needs {test}, or {file} and {name}")
+    if not code + rest and kept:
+        return _unsure("the fix and its test are in the same file (%s), so the fix cannot be taken out without the test" % kept[0])
+    if not code + rest:
+        return _unsure("it changes nothing but tests, so there is no fix to take out")
+    with _copy(repo, commit, [*links, *_libraries(repo, code + rest + [path for path, _ in named.values()])]) as copy:
+        return _judge(_Trial(repo, copy, command, seconds), commit, named, code, rest, kept)
+
+
+def _judge(trial, commit, named, code, rest, kept):
+    """Red has to come from the old code and from nothing else, so only one thing is changed at a time."""
     red, still = ("%s::%s" % named[what] for what in (RED, STILL))
-    with _copy(repo, commit, links) as copy:
-        for what, name in ((RED, red), (STILL, still)):
-            failed, said = _run(repo, copy, command, named[what], seconds)
-            if failed:
-                return [], ["could not tell: %s is red even with the fix in. Either the fix does not work, or the test "
-                            "cannot run in a copy (see --link). It printed:%s" % (name, _end_of(said))], []
-        for how, path in code:                                 # the fix goes out
-            if how == "A":
-                os.remove(os.path.join(copy, path))
-            else:
-                git(copy, "checkout", "-q", commit + "~1", "--", path)
-        wrong = []
-        failed, said = _run(repo, copy, command, named[RED], seconds)
-        if failed and MISSING.search(said):
-            wrong.append("not proved: %s is red only because something new is missing without the fix" % red)
-        if _run(repo, copy, command, named[STILL], seconds)[0]:
-            wrong.append("not proved: %s was red before the fix too, so it does not show that something still works" % still)
-        if not failed:
-            for _, path in code:                               # green: does it read these files at all?
-                os.makedirs(os.path.dirname(os.path.join(copy, path)), exist_ok=True)
-                with open(os.path.join(copy, path), "w") as f:
-                    f.write(BROKEN)
-            if not _run(repo, copy, command, named[RED], seconds)[0]:
-                return [], ["could not tell: %s stays green without the fix, but it does not read the changed files in the copy at all. "
-                            "Either it tests something else, or it runs an installed or built version of your code" % red], []
-            wrong.insert(0, "not proved: %s stays green without the fix" % red)
-    return wrong, [], [] if wrong else ["proved: %s goes red without the fix, %s stays green" % (red, still)]
+    for what, name in ((RED, red), (STILL, still)):
+        failed, said = trial.run(named[what])
+        if failed:
+            return _unsure("%s is red even with the fix in. Either the fix does not work, or the test cannot run in a copy (see --link). It printed:%s" % (name, _end_of(said)))
+        if failed is None:
+            return _unsure("the command runs no test for %s. It printed:%s" % (name, _end_of(said)))
+    if code:
+        trial.put(code, commit + "~1")
+        failed, said = trial.run(named[RED])
+        if failed:
+            return _red(trial, commit, named, code, rest, said)
+        if failed is None:
+            return _unsure("%s is not run at all without the change to %s" % (red, _some(code)))
+    if rest:
+        trial.put(rest, commit + "~1")
+        if trial.run(named[RED])[0]:
+            return _unsure("%s goes red only when %s before%s. If that is the fix, this proves it. If the test only needs it to run, it proves nothing" % (
+                red, _some(rest) + (" is as it was" if len(rest) == 1 else " are as they were"), " too" if code else ""))
+    if kept:
+        return _unsure("%s stays green without the change to %s, but %s was left as it is, because the test is in it" % (red, _some(code + rest), kept[0]))
+    trial.put(code or rest, None)                              # still green. Does it read the code, and is it run at all?
+    reads = trial.run(named[RED])[0]
+    trial.put(code or rest, commit + "~1")
+    trial.put([named[RED][0]], None)
+    if not trial.run(named[RED])[0]:
+        return _unsure("%s is not run at all without the change to %s" % (red, _some(code + rest)))
+    if not reads:
+        return _unsure("%s stays green without the fix, but it does not read the changed files in the copy at all. "
+                       "Either it tests something else, or it runs an installed or built version of your code" % red)
+    return ["not proved: %s stays green without the fix" % red], [], []
 
 
-def _end_of(said, lines=8):
-    return "".join("\n      | " + line[:150] for line in [line for line in said.split("\n") if line.strip()][-lines:]) or " nothing"
+def _red(trial, commit, named, code, rest, said):
+    """The first test is red with the old code. This looks for every other reason it could have."""
+    red, still = ("%s::%s" % named[what] for what in (RED, STILL))
+    without = "without the change to %s" % _some(code)
+    if MISSING.search(said):
+        return _unsure("%s goes red %s, but perhaps only because something new is missing there, not because of the fault. It printed:%s" % (red, without, _end_of(said, MISSING)))
+    failed, also = trial.run(named[STILL])
+    if failed and MISSING.search(also):
+        return _unsure("%s cannot run %s. It printed:%s" % (still, without, _end_of(also, MISSING)))
+    if failed and rest:
+        trial.put(rest, commit + "~1")
+        if not trial.run(named[STILL])[0]:
+            return _unsure("%s goes red too when only %s as %s before. The old code may not work with the new %s. It printed:%s" % (
+                still, _some(code) + (" is" if len(code) == 1 else " are"), "it was" if len(code) == 1 else "they were", _some(rest), _end_of(also)))
+    if failed:
+        return ["not proved: %s was red before the fix too, so it does not show that something still works" % still], [], []
+    if failed is None:
+        return _unsure("%s is not run at all %s" % (still, without))
+    trial.put(code, commit)
+    failed, again = trial.run(named[RED])
+    if failed:
+        return _unsure("%s stays red when the fix is back in, so something else turns it red, such as a file that an earlier run left behind. It printed:%s" % (red, _end_of(again)))
+    return [], [], ["proved: %s goes red %s, and %s stays green. Red looks like this:%s" % (red, without, still, _end_of(said, WHY, 0))]
+
+
+def _unsure(why):
+    return [], ["could not tell: " + why], []
+
+
+def ran_nothing(said, command):
+    """The exit code was 0. Was there a test, or has none of them this name?"""
+    names = re.findall(r"^\s*\u2714 (.+?)(?: \([\d.]+ms\))?$", said, re.M)     # node --test counts the file itself when no test in it has the name
+    if names and re.search(r"\{(name|test)\}", command) and all(re.search(r"\.[cm]?[jt]sx?$", name) for name in names):
+        return True
+    return bool(NO_TEST.search(said)) and not A_TEST_RAN.search(said)
+
+
+def _some(paths, most=4):
+    return ", ".join(paths[:most]) + (" and %d more" % (len(paths) - most) if len(paths) > most else "")
+
+
+def _libraries(repo, paths):
+    """Where installed JavaScript libraries may be: beside any package.json, and beside these files or in any folder above them."""
+    folders = {os.path.dirname(p) for p in git(repo, "ls-files", "-z", "--", "package.json", "*/package.json").split("\0")}
+    for path in paths:
+        while path:
+            path = os.path.dirname(path)
+            folders.add(path)
+    return [os.path.join(f, "node_modules") for f in sorted(folders)]
+
+
+def _end_of(said, telling=WHY, last=5):
+    """Of what a test printed: up to three lines that say why, and the last ones."""
+    lines = [line for line in said.split("\n") if line.strip()]
+    why = [n for n, line in enumerate(lines) if telling.search(line)][-3:]
+    shown = sorted({*why, *range(max(0, len(lines) - (last or 0 if why else 3)), len(lines))})
+    return "".join("\n      | " + lines[n][:150] for n in shown) or " nothing"
 
 
 @contextlib.contextmanager
 def _copy(repo, commit, links=()):
     """A second working folder at this commit, away from the one you work in, and gone afterward. Installed libraries are not in git, so it gets a link to them."""
-    home = tempfile.mkdtemp(prefix="who-sees-it-")
+    home = os.path.realpath(tempfile.mkdtemp(prefix="who-sees-it-"))
     copy = os.path.join(home, "copy")
-    libraries = [os.path.join(os.path.dirname(p), "node_modules") for p in git(repo, "ls-files", "-z", "--", "package.json", "*/package.json").split("\0") if p]
     try:
-        git(repo, "worktree", "add", "-q", "--detach", copy, commit)
-        for path in ["node_modules", ".venv", "venv", *libraries, *links]:
+        git(repo, *NO_HOOKS, "worktree", "add", "-q", "--detach", copy, commit)
+        for path in [".venv", "venv", *links]:
             here, there = os.path.join(repo, path), os.path.join(copy, path)
             if os.path.exists(here) and not os.path.lexists(there) and os.path.isdir(os.path.dirname(there)):
                 os.symlink(here, there)
@@ -537,26 +637,67 @@ def _copy(repo, commit, links=()):
         git(repo, "worktree", "prune")
 
 
+NO_HOOKS = ("-c", "core.hooksPath=" + os.devnull)              # a hook that installs libraries after a checkout would do it through the links
+
+
 def _words(command, test):
     """The words of the command for this test. There is no shell: a commit message cannot smuggle a command in."""
     words = {"{test}": "%s::%s" % test, "{file}": test[0], "{name}": test[1]}
     return [re.sub(r"\{(test|file|name)\}", lambda m: words[m.group(0)], a) for a in shlex.split(command)]
 
 
-def _run(repo, copy, command, test, seconds):
-    """Runs one test. -> (it failed, what it printed)"""
-    args = _words(command, test)
-    paths = [p.replace(repo, copy, 1) if p.startswith(repo) else p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",        # a kept .pyc could still hold the fix
-               PYTHONPATH=os.pathsep.join([os.path.join(copy, "src"), copy, *paths]))      # before a project that is installed in place
+class _Trial:
+    """The copy: files can be put back to how they were before the fix, and tests can run."""
+
+    def __init__(self, repo, copy, command, seconds):
+        self.repo, self.copy, self.command, self.seconds, self.ran = repo, copy, command, seconds, 0
+
+    def put(self, paths, version):
+        """These files as they were in this version. One that was not there is taken away. No version: broken on purpose."""
+        while int(time.time()) <= int(self.ran):               # build tools know a changed file by its time, some of them only to the second
+            time.sleep(0.05)
+        there = set(git(self.copy, "ls-tree", "-r", "-z", "--name-only", version, "--", *paths).split("\0")) & set(paths) if version else set()
+        if there:
+            git(self.copy, *NO_HOOKS, "--literal-pathspecs", "checkout", "-q", version, "--", *sorted(there))
+        for path in set(paths) - there:
+            full = os.path.join(self.copy, path)
+            if os.path.lexists(full):
+                os.remove(full)                                # a link itself, never the file it points to
+            if not version:
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w") as f:
+                    f.write(BROKEN)
+
+    def run(self, test):
+        """Runs one test. -> (it failed, or None when the command ran no test at all; what it printed)"""
+        args = _words(self.command, test)
+        paths = [p.replace(self.repo, self.copy, 1) if p.startswith(self.repo) else p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",    # a kept .pyc could still hold the fix
+                   PYTHONPATH=os.pathsep.join([os.path.join(self.copy, "src"), self.copy, *paths]))      # before a project that is installed in place
+        try:
+            test_run = subprocess.Popen(args, cwd=self.copy, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        encoding="utf-8", errors="replace", start_new_session=True)
+        except OSError as e:
+            raise CannotRun('cannot run "%s": %s%s' % (args[0], e.strerror, ". On this computer it may be called python3" if args[0] == "python" else ""))
+        try:
+            said = test_run.communicate(timeout=self.seconds)[0]
+            return None if not test_run.returncode and ran_nothing(said, self.command) else test_run.returncode != 0, said
+        except subprocess.TimeoutExpired:
+            return True, "not finished after %d seconds" % self.seconds
+        finally:
+            _stop(test_run)
+            self.ran = time.time()
+
+
+def _stop(process):
+    """With everything it started: without the fix, a test may run forever, or leave a server behind."""
     try:
-        run = subprocess.run(args, cwd=copy, env=env, timeout=seconds, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
-    except subprocess.TimeoutExpired:
-        return True, "not finished after %d seconds" % seconds
-    except OSError as e:
-        raise CannotRun('cannot run "%s": %s%s' % (args[0], e.strerror, ". On this computer it may be called python3" if args[0] == "python" else ""))
-    return run.returncode != 0, run.stdout
+        os.killpg(process.pid, signal.SIGKILL)
+    except (AttributeError, OSError):                          # quiet: Windows has no process groups, and mostly there is nothing left to stop
+        if process.poll() is None:
+            process.kill()
+    process.wait()
+    process.stdout.close()
 
 
 # ---------------------------------------------------------------- the command

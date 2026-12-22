@@ -21,7 +21,7 @@ curl -O https://raw.githubusercontent.com/tsmartin29/who-sees-it/main/who_sees_i
 
 Put the file anywhere and run it inside your project, which has to be in git. In the commands below, `main` is the branch your change started from. **Commit your change first:** the tool reads commits, not files that are still open.
 
-The first check works with any test command. The second reads Python, JavaScript and TypeScript.
+The first check works in any language, with any command that can run one test by its name. The second reads Python, JavaScript and TypeScript.
 
 ## A fix and its two tests
 
@@ -41,16 +41,36 @@ $ python3 who_sees_it.py fixes main --prove "python3 -m pytest -q {test}"
 who-sees-it: 1 fix: 0 proved, 1 not proved, 0 could not be checked
 ```
 
-With `--prove`, the tool makes a second copy of the project and runs both tests there. Then it puts the old code back in the copy and runs them again. There are three answers:
+This test looked at one o'clock, and one o'clock was never wrong. Once it looks at midnight, the same command says:
 
-- **proved:** the first test goes red without the fix, and the second stays green.
-- **not proved:** the first test stays green without the fix. Or it is red only because it calls something the fix added. Or the second test was red before the fix too.
-- **could not tell:** a test is red even with the fix in, or it never reads the code in the copy. Then the tool shows what the test printed. It does not blame the fix.
+```
+7f81d60f3  fix: midnight is hour 0, not 24
+    proved: tests/test_clock.py::test_midnight goes red without the change to clock.py, and tests/test_clock.py::test_noon stays green. Red looks like this:
+      | E       assert 24 == 0
+      | tests/test_clock.py:4: AssertionError
+      | FAILED tests/test_clock.py::test_midnight - assert 24 == 0
+who-sees-it: 1 fix: 1 proved, 0 not proved, 0 could not be checked
+```
+
+With `--prove`, the tool makes a second copy of the project and runs both tests there. Then it puts the old code back in the copy and runs them again. In the end it puts the fix back in, and the first test has to turn green again. There are three answers:
+
+- **proved:** the first test goes red with the old code, and the second stays green. The tool shows what red looked like, so you can see for yourself that the test met the fault and nothing else.
+- **not proved:** the first test stays green with the old code. Or the second test was red before the fix too.
+- **could not tell:** something else may be the reason. The tool says what it saw, shows what the test printed, and does not blame the fix.
+
+A test can be red for many reasons that have nothing to do with the fault. In these cases the answer is "could not tell":
+
+- A test is red even with the fix in, or stays red when the fix is back.
+- It calls something new that the old code does not have, or the old code cannot be built with it.
+- It goes red only when something other than the changed code is put back too: a new file, a data file, or a build file with a list of tests.
+- The command runs no test with this name, or the test never reads the code in the copy.
+- The fix and its test are in the same file, as is usual in Rust.
 
 Good to know:
 
-- Your own files are not touched.
-- The copy holds what is in git, plus a link to `node_modules`, `.venv` and `venv`. For anything else your tests need, such as a settings file, add `--link .env`.
+- Your own files are not touched, and no git hooks run in the copy.
+- The copy holds what is in git, plus links to `.venv`, `venv` and every `node_modules`, also one in a folder such as `frontend`. For anything else your tests need, such as a settings file, add `--link .env`.
+- For each fix it runs five or six times one test, never the whole suite. A test that fails now and then can still fool it.
 - In your test command, `{test}` stands for `tests/test_clock.py::test_midnight`. Other test runners may want `{file}` and `{name}`: `--prove "npx jest {file} -t {name}"`.
 - The command runs without a shell, so a commit message cannot smuggle one in.
 - A commit is a fix when its first line starts with fix, fixes, fixed, bugfix or hotfix, also after a word and a colon (`ui: fix ...`), and when it changes more than documentation. With `--word` you can use your own word. The tool says how many commits it did not count.
@@ -145,7 +165,7 @@ Ruff, Bandit, ESLint, tightdiff and sloplint check much more than error handlers
 
 ## Tried on open projects
 
-This is about the second check, for error handlers. The first one needs commits that name their tests, and these projects do not do that.
+This is about the second check, for error handlers. The first one needs commits that name their tests, and these projects do not do that. I tried it on 28 small projects made for the purpose, in Python, JavaScript, Ruby, Perl, C, Rust and shell. In ten cases the "fix" changed only a comment, and none of the ten was called proved.
 
 On December 22, 2026 the tool read 1,000 commits each of four well-known projects, with `--comments`, because they do not use `seen:` and `quiet:`.
 
@@ -170,7 +190,7 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 - A reason can be wrong. It is there for a person to read.
 - JavaScript is read by a small scanner, not a full parser. It does not see `.then(ok, () => {})`, and it does not read page templates such as `.vue` and `.svelte`.
 - Python is read by the Python that runs the tool, so use one at least as new as your code.
-- "Red only because something new is missing" is recognized by the usual error messages of Python and JavaScript. For other languages, look yourself.
+- Whether a test is red only because something new is missing is read from the usual error messages of common languages. That list cannot be complete, so look at what red looked like.
 - `--prove` runs your tests. Use it on code you would run anyway.
 
 ## Tests
@@ -179,4 +199,4 @@ On December 22, 2026 the tool read 1,000 commits each of four well-known project
 python3 -m unittest discover -s tests
 ```
 
-149 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+170 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
