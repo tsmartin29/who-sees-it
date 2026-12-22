@@ -78,3 +78,17 @@ A comment or docstring already explains these:
 
 - [zerver/lib/singleton_bmemcached.py:48](https://github.com/zulip/zulip/blob/4f70677c06f7a248414121c00f95ff165cd11362/zerver/lib/singleton_bmemcached.py#L48): "Turn on TCP keepalives, with aggressive timers, on a freshly opened ... a genuinely dead peer promptly rather than on next use. nocoverage Best-effort: never let socket tuning break cache connectivity."
 - [zproject/backends.py:3990](https://github.com/zulip/zulip/blob/4f70677c06f7a248414121c00f95ff165cd11362/zproject/backends.py#L3990): "nocoverage These can be raised if SAMLResponse is missing or badly formatted. Fall through to returning None."
+
+## Fixes that change no test file
+
+The same 4,000 commits, read with `python3 who_sees_it.py fixes <older commit> <newer commit>`. A commit counts as a fix when its first line says so and it changes more than documentation.
+
+| | Fixes | Change no test file |
+|---|---|---|
+| Django | 412 | 62 |
+| Home Assistant | 53 | 10 |
+| Immich | 428 | 274 |
+| Zulip | 145 | 88 |
+| **Together** | **1,038** | **434** |
+
+It does not say that these fixes are wrong or were never tested.
