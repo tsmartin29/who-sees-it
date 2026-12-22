@@ -591,8 +591,8 @@ def _red(trial, commit, named, code, rest, said):
     if failed:
         return _unsure("%s stays red when the fix is back in, so something else turns it red, such as a file that an earlier run left behind. It printed:%s" % (red, _end_of(again)))
     which, idle = _which(trial, commit, named[RED], code)
-    return [], [], ["proved: %s goes red without the change to %s%s, and %s stays green. Red looks like this:%s" % (
-        red, _some(which), " (the change to %s makes no difference to it)" % _some(idle) if idle else "", still, _end_of(said, WHY, 0))]
+    return [], [], ["proved: %s goes red without the change to %s%s%s" % (
+        red, _some(which), " (the change to %s makes no difference to it)" % _some(idle) if idle else "", _end_of(said, WHY, 0)), "and %s stays green" % still]
 
 
 def _which(trial, commit, test, code):

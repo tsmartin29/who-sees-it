@@ -173,9 +173,8 @@ class Prove(WithARepo):
         self.fix(RED, STILL)
         code, said = self.prove()
         self.assertEqual(code, 0, said)
-        self.assertIn("    proved: tests/test_clock.py::Clock.test_midnight goes red without the change to clock.py, "
-                      "and tests/test_clock.py::Clock.test_noon stays green. Red looks like this:\n", said)
-        self.assertIn("      | AssertionError: 24 != 0\n", said)
+        self.assertIn("    proved: tests/test_clock.py::Clock.test_midnight goes red without the change to clock.py\n", said)
+        self.assertIn("      | AssertionError: 24 != 0\n    and tests/test_clock.py::Clock.test_noon stays green\n", said)
         self.assertIn("1 fix: 1 proved, 0 not proved, 0 could not be checked\n", said)
 
     def test_a_test_that_would_not_have_caught_it(self):
@@ -363,11 +362,11 @@ class Prove(WithARepo):
     def test_which_of_the_changed_files_made_the_difference(self):
         hours = "import a, b\ndef hour(minutes):\n    return minutes // 60 %% %s\n"
         for name, before, after, said_so in (
-                ("only a comment in clock.py", {"clock.py": FIX, "visits.py": "LATE = 1500\n"}, {"clock.py": FIX + "# midnight\n", "visits.py": "LATE = 1440\n"}, "visits.py (the change to clock.py makes no difference to it), and"),
-                ("a second file that was only tidied up", {"clock.py": BUG, "visits.py": "LATE  =  1440\n"}, {"clock.py": FIX, "visits.py": "LATE = 1440\n"}, "clock.py (the change to visits.py makes no difference to it), and"),
-                ("each of two is enough", {"clock.py": hours % "max(a.N, b.N)", "a.py": "N = 99\n", "b.py": "N = 98\n"}, {"clock.py": hours % "max(a.N, b.N)", "a.py": "N = 24\n", "b.py": "N = 24\n"}, "a.py, b.py, and"),
-                ("only both together", {"clock.py": hours % "min(a.N, b.N)", "a.py": "N = 99\n", "b.py": "N = 98\n"}, {"clock.py": hours % "min(a.N, b.N)", "a.py": "N = 24\n", "b.py": "N = 24\n"}, "a.py, b.py, and"),
-                ("one cannot run without the other", {"clock.py": BUG, "a.py": "M = 1\n"}, {"clock.py": "from a import N\n" + FIX.replace("24", "N"), "a.py": "N = 24\n"}, "clock.py, and")):
+                ("only a comment in clock.py", {"clock.py": FIX, "visits.py": "LATE = 1500\n"}, {"clock.py": FIX + "# midnight\n", "visits.py": "LATE = 1440\n"}, "visits.py (the change to clock.py makes no difference to it)\n"),
+                ("a second file that was only tidied up", {"clock.py": BUG, "visits.py": "LATE  =  1440\n"}, {"clock.py": FIX, "visits.py": "LATE = 1440\n"}, "clock.py (the change to visits.py makes no difference to it)\n"),
+                ("each of two is enough", {"clock.py": hours % "max(a.N, b.N)", "a.py": "N = 99\n", "b.py": "N = 98\n"}, {"clock.py": hours % "max(a.N, b.N)", "a.py": "N = 24\n", "b.py": "N = 24\n"}, "a.py, b.py\n"),
+                ("only both together", {"clock.py": hours % "min(a.N, b.N)", "a.py": "N = 99\n", "b.py": "N = 98\n"}, {"clock.py": hours % "min(a.N, b.N)", "a.py": "N = 24\n", "b.py": "N = 24\n"}, "a.py, b.py\n"),
+                ("one cannot run without the other", {"clock.py": BUG, "a.py": "M = 1\n"}, {"clock.py": "from a import N\n" + FIX.replace("24", "N"), "a.py": "N = 24\n"}, "clock.py\n")):
             with self.subTest(name=name):
                 self.start_again()
                 for path, text in before.items():

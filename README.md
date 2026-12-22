@@ -45,10 +45,11 @@ This test looked at one o'clock, and one o'clock was never wrong. Once it looks 
 
 ```
 7f81d60f3  fix: midnight is hour 0, not 24
-    proved: tests/test_clock.py::test_midnight goes red without the change to clock.py, and tests/test_clock.py::test_noon stays green. Red looks like this:
+    proved: tests/test_clock.py::test_midnight goes red without the change to clock.py
       | E       assert 24 == 0
       | tests/test_clock.py:4: AssertionError
       | FAILED tests/test_clock.py::test_midnight - assert 24 == 0
+    and tests/test_clock.py::test_noon stays green
 who-sees-it: 1 fix: 1 proved, 0 not proved, 0 could not be checked
 ```
 
@@ -130,7 +131,7 @@ Only handlers with a new or changed line are read, so an old project can start t
 
 ## What the exit code means
 
-| | |
+| Code | Meaning |
 |---|---|
 | 0 | All is well. |
 | 1 | A fix is not proved, or a failure is hidden. |
@@ -147,7 +148,9 @@ With `who_sees_it.py` in the top folder of your project:
 - run: python3 who_sees_it.py catches "origin/$BASE"
   env:
     BASE: ${{ github.base_ref }}
-- run: python3 who_sees_it.py fixes "origin/$BASE" --allow-none --prove "python3 -m pytest -q {test}"
+- run: >
+    python3 who_sees_it.py fixes "origin/$BASE" --allow-none
+    --prove "python3 -m pytest -q {test}"
   if: always()
   env:
     BASE: ${{ github.base_ref }}
@@ -164,12 +167,12 @@ With `who_sees_it.py` in the top folder of your project:
 
 Ruff, Bandit, ESLint, tightdiff and sloplint check much more than error handlers. Keep using them. In December 2026 I did not find a small tool that proves a fix in any project with a test command, or one that asks for the reason in words and shows it to the reviewer.
 
-## Tried on open projects
+## How it was tried
 
 **The first check** needs commits that name their two tests, and the projects below do not do that. So two AI agents, one of which had never seen its code, made 43 small projects to fool it, in Python, JavaScript, Ruby, Perl, C, Rust and shell:
 
 - In 22 of them the fix was real. 14 were proved, and for 8 the tool could not tell. It called none of them "not proved".
-- In 21 the "fix" repaired nothing: it changed only a comment, or the new test called something new. 17 were not called proved. Four were: in two the test hid the error message, one test failed every second time, and in one the only change that mattered was in a file with test data. The tool named that file.
+- In 21 the "fix" repaired nothing: it changed only a comment, or the new test only called something new. 17 of these were not called proved. Four were: in two the test hid the error message, one test failed every second time, and in one the only change that mattered was in a file with test data. The tool named that file.
 
 **The second check**, for error handlers, was tried on real changes. On December 22, 2026 the tool read 1,000 commits each of four well-known projects, with `--comments`, because they do not use `seen:` and `quiet:`.
 
