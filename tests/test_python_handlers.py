@@ -228,6 +228,13 @@ class AnyCommentAsAReason(unittest.TestCase):
         self.assertEqual([h.reason for h in tool.python_handlers(text.replace("Returns None", "Gives up"), comments=True)], [None])
         self.assertEqual([h.reason for h in tool.python_handlers(text)], [None])
 
+    def test_a_docstring_of_three_words_explains_nothing(self):
+        text = 'def names(x):\n    """Names or None."""\n    try:\n        return ask(x)\n    except OSError:\n        return None\n'
+        self.assertEqual([h.reason for h in tool.python_handlers(text, comments=True)], [None])
+
+    def test_suppress_outside_any_function(self):
+        self.assertEqual(why("with suppress(OSError):\n    work()\n", comments=True), ["suppress() drops it"])
+
     def test_not_unless_it_is_asked_for(self):
         self.assertEqual([h.reason for h in tool.python_handlers(handler("pass  # the file may be gone by now"))], [None])
 

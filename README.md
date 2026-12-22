@@ -143,4 +143,4 @@ In the same 4,000 commits, 1,038 say in their first line that they fix something
 python3 -m unittest discover -s tests
 ```
 
-131 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+133 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.

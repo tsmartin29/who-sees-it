@@ -91,6 +91,8 @@ class NothingToTell(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(why(text + "\n"), [])
         self.assertEqual(why("try { save(JSON.parse(t)); } catch (e) {}\n"), ["does nothing"])
+        self.assertEqual(why("try { t.trim(); } catch (e) {}\n"), ["does nothing"])
+        self.assertEqual(why("JSON.parse(t); } catch (e) {}\n"), ["does nothing"])      # half a file: no try to look into
         self.assertEqual(why("try { return JSON.parse(t); } catch (e) { return {}; }\n", strict=True), ["returns {}"])
 
     def test_cleaning_up(self):
