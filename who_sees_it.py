@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""who-sees-it: when this fails, who sees it?"""
+import argparse
+import ast
+import bisect
+import contextlib
+import io
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tokenize
+from collections import namedtuple
+
+Handler = namedtuple("Handler", "line head why reason")      # reason: None when nobody gave one
+Found = namedtuple("Found", "path handler")
+Changes = namedtuple("Changes", "found unread read")         # unread: files it could not read, read: how many it did
+
+# A reason has to be a sentence: which screen, log or person shows the failure, or why nobody needs to know.
+REASON = re.compile(r"\b(seen|quiet):\s*(\S+(?:\s+\S+){2,})")
+
+# `except KeyError: return None` says itself what was expected. These are only asked about with --strict.
+NARROW = {
+    "AttributeError", "CancelledError", "EOFError", "Empty", "FileExistsError", "FileNotFoundError", "Full",
+    "GeneratorExit", "ImportError", "IndexError", "KeyError", "KeyboardInterrupt", "LookupError",
+    "ModuleNotFoundError", "NameError", "NotImplementedError", "ProcessLookupError", "StopAsyncIteration",
+    "StopIteration", "TypeError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError", "ValueError",
+    "ZeroDivisionError",
+}
+NARROW_ENDINGS = ("NotFound", "NotFoundError", "DoesNotExist")
+COMMENT_STARTS = ("#", "//", "/*", "*")
+
+QUIET_LEVELS = {"debug": "a debug line", "info": "an info line"}
+SEEN_LEVELS = {"warning": "a warning line", "warn": "a warning line", "error": "an error line",
+               "exception": "an error line", "critical": "a critical line", "fatal": "a critical line"}
+
+
+# ---------------------------------------------------------------- Python
+
+def python_handlers(text, new=None, strict=False):
+    """The error handlers in this Python file that hide the failure, in the order of the file.
+    new: only those with one of these line numbers in them. strict: narrow errors and log lines are asked about too."""
+    lines, notes, found = text.split("\n"), _comments(text), []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.ExceptHandler):
+            errors, last, why = node.type, node.end_lineno, _quiet(node.body, strict)
+        elif isinstance(node, (ast.With, ast.AsyncWith)) and _suppress(node):
+            errors, last, why = _suppress(node), max(node.lineno, node.body[0].lineno - 1), "suppress() drops it"
+        else:
+            continue
+        if why is None or (_narrow(errors) and not strict):
+            continue
+        if new is None or not new.isdisjoint(range(node.lineno, last + 1)):
+            under = [last + 1] if _indent(lines, last + 1) > node.col_offset else []
+            found.append(Handler(node.lineno, lines[node.lineno - 1].strip(), why, _reason(node.lineno, last, lines, notes, under)))
+    return sorted(found, key=lambda h: h.line)
+
+
+def _comments(text):
+    """{line number: the comment on it}"""
+    return {t.start[0]: t.string for t in tokenize.generate_tokens(io.StringIO(text).readline)
+            if t.type == tokenize.COMMENT}
+
+
+def _indent(lines, n):
+    """How far line n is indented when it is a comment and nothing else, else -1."""
+    line = lines[n - 1] if 0 < n <= len(lines) else ""
+    return len(line) - len(line.lstrip()) if line.lstrip().startswith(COMMENT_STARTS) else -1
+
+
+def _reason(first, last, lines, notes, under=()):
+    """The reason given on the handler's own lines, on a comment line right above it, or on a line in `under`."""
+    above = [first - 1] if _indent(lines, first - 1) >= 0 else []
+    for n in [*above, *range(first, last + 1), *under]:
+        m = REASON.search(notes.get(n, ""))
+        if m:
+            return "%s: %s" % (m.group(1), m.group(2).replace("*/", "").strip())
+    return None
+
+
+def _suppress(node):
+    """What `with suppress(...)` drops, as one tuple, or None when this is another `with`."""
+    for item in node.items:
+        call = item.context_expr
+        if isinstance(call, ast.Call) and _name(call.func) == "suppress":
+            return ast.Tuple(elts=call.args)
+    return None
+
+
+def _name(node):
+    """The last part of a dotted name: queue.Empty -> Empty."""
+    return getattr(node, "attr", None) or getattr(node, "id", "")
+
+
+def _narrow(errors):
+    if errors is None:
+        return False
+    names = [_name(e) for e in (errors.elts if isinstance(errors, ast.Tuple) else [errors])]
+    return all(n in NARROW or n.endswith(NARROW_ENDINGS) for n in names)
+
+
+def _quiet(steps, strict):
+    """What these steps do, in words, when none of them tells anybody anything. None as soon as one of them might."""
+    said = []
+    for step in steps:
+        what = _quiet_step(step, strict)
+        if what is None:
+            return None
+        said += [what] if what else []
+    return ", ".join(said) or "does nothing"
+
+
+def _quiet_step(step, strict):
+    if isinstance(step, ast.Pass) or (isinstance(step, ast.Expr) and isinstance(step.value, ast.Constant)):
+        return ""
+    if isinstance(step, ast.Continue):
+        return "skips to the next one"
+    if isinstance(step, ast.Break):
+        return "stops the loop"
+    if isinstance(step, ast.Return) and _nothing(step.value):
+        return "returns " + (ast.unparse(step.value) if step.value else "None")
+    if isinstance(step, ast.Assign) and _nothing(step.value) and all(isinstance(t, ast.Name) for t in step.targets):
+        return "sets %s to %s" % (step.targets[0].id, ast.unparse(step.value))
+    if isinstance(step, ast.If):
+        what = _quiet(step.body + step.orelse, strict)
+        return "" if what == "does nothing" else what
+    if isinstance(step, ast.Expr) and isinstance(step.value, ast.Call):
+        return _quiet_log(step.value.func, strict)
+    return None
+
+
+def _nothing(value):
+    """A value that tells the caller nothing about a failure: None, True, 0, '', [], dict(), (None, [])."""
+    if value is None:
+        return True
+    if isinstance(value, ast.UnaryOp):
+        return _nothing(value.operand)
+    if isinstance(value, ast.Constant):
+        return not (isinstance(value.value, (str, bytes)) and value.value)
+    if isinstance(value, (ast.List, ast.Set, ast.Tuple)):
+        return all(_nothing(e) for e in value.elts)
+    if isinstance(value, ast.Dict):
+        return not value.keys
+    return isinstance(value, ast.Call) and _name(value.func) in ("dict", "list", "set", "tuple") and not (
+        value.args or value.keywords)
+
+
+def _quiet_log(func, strict):
+    """A log line nobody is woken by. A warning or worse counts as seen, and so does print; with --strict nothing does."""
+    if isinstance(func, ast.Name) and func.id == "print":
+        return "prints a line" if strict else None
+    if isinstance(func, ast.Attribute) and "log" in _name(func.value).lower():
+        level = QUIET_LEVELS.get(func.attr) or (strict and SEEN_LEVELS.get(func.attr))
+        return "writes " + level if level else None
+    return None
+
+
+# ---------------------------------------------------------------- JavaScript and TypeScript
+
+ARGS = r"\((?:[^()]|\([^()]*\))*\)"                          # (e), (e: Error), (a = f(b))
+VALUE = r"null|undefined|true|false|-?\d+(?:\.\d+)?|''|\"\"|``|\[\s*\]|\{\s*\}|void 0"
+CATCH = re.compile(r"(?<![.\w$])catch\s*(?:%s\s*)?\{" % ARGS)
+PROMISE = re.compile(r"\.\s*catch\s*\(")
+ARROW = re.compile(r"\s*(?:async\s*)?(?:%s(?:\s*:[^={]+)?|[\w$]+)\s*=>\s*" % ARGS)
+FUNCTION = re.compile(r"\s*(?:async\s+)?function\b[^(]*%s(?:\s*:[^{]+)?\s*" % ARGS)
+NOOP = re.compile(r"\s*(?:[\w$]+\.)*noop\s*,?\s*$")
+END = r"[ \t]*(?=[;\n]|$)"
+RETURN = re.compile(r"return(?![\w$])[ \t]*(%s)?" % VALUE + END)
+LEAVE = re.compile(r"(continue|break)\b[^;\n]*")
+SET = re.compile(r"([\w$]+)\s*=\s*(%s)" % VALUE + END)
+CONSOLE = re.compile(r"(?:window\.)?console\.(\w+)\s*\(")
+QUIET_CONSOLE = dict(QUIET_LEVELS, log="a log line", trace="a debug line", dir="a log line")
+REGEX_AFTER = re.compile(r"(?:^|[(,=:\[!&|?{;+\-*%~^]|=>|\b(?:return|typeof|case|in|of|void|throw|new|else|do|await|yield))\s*$")
+
+
+def script_handlers(text, new=None, strict=False):
+    """The same for a JavaScript or TypeScript file: catch blocks, and what is given to .catch() of a promise."""
+    code, notes, starts = _code_only(text)
+    lines, found = text.split("\n"), []
+    for m in [*CATCH.finditer(code), *PROMISE.finditer(code)]:
+        end = _closing(code, m.end() - 1)
+        inside = code[m.end():end]
+        why = _quiet_script(inside, strict) if code[m.end() - 1] == "{" else _quiet_function(inside, strict)
+        first, last = bisect.bisect_right(starts, m.start()), bisect.bisect_right(starts, end)
+        if why and (new is None or not new.isdisjoint(range(first, last + 1))):
+            found.append(Handler(first, lines[first - 1].strip(), why, _reason(first, last, lines, notes)))
+    return sorted(found, key=lambda h: h.line)
+
+
+def _closing(code, at):
+    """Where the bracket that opens at this place closes."""
+    opens, depth = code[at], 0
+    closes = {"{": "}", "(": ")"}[opens]
+    for i in range(at, len(code)):
+        depth += (code[i] == opens) - (code[i] == closes)
+        if not depth:
+            return i
+    return len(code)
+
+
+def _quiet_function(given, strict):
+    """The same for what stands between the brackets of .catch( ): an arrow function, a function, or noop."""
+    if NOOP.match(given):
+        return "does nothing"
+    m = ARROW.match(given) or FUNCTION.match(given)
+    if not m:
+        return None
+    body = given[m.end():].rstrip(" \t\n,")
+    if body.startswith("{"):
+        return _quiet_script(body[1:_closing(body, 0)], strict)
+    if body.startswith("(") and _closing(body, 0) == len(body) - 1:
+        body = body[1:-1].strip()
+    return _quiet_script(body if CONSOLE.match(body) else "return " + body, strict)
+
+
+def _quiet_script(body, strict):
+    """What this code does, in words, when none of it tells anybody anything. None as soon as one step might."""
+    said, rest = [], body.strip()
+    while rest:
+        m = RETURN.match(rest) or LEAVE.match(rest) or SET.match(rest) or CONSOLE.match(rest)
+        if not m:
+            return None
+        end = m.end()
+        if m.re is RETURN:
+            said.append("returns " + (m.group(1) or "undefined"))
+        elif m.re is LEAVE:
+            said.append("skips to the next one" if m.group(1) == "continue" else "stops the loop")
+        elif m.re is SET:
+            said.append("sets %s to %s" % m.groups())
+        else:
+            level = QUIET_CONSOLE.get(m.group(1)) or (strict and SEEN_LEVELS.get(m.group(1)))
+            if not level:
+                return None
+            said.append("writes " + level)
+            end = _closing(rest, end - 1) + 1
+        rest = rest[end:].lstrip(" \t\n;")
+    return ", ".join(said) or "does nothing"
+
+
+def _code_only(text):
+    """-> (the text with comments, strings and patterns blanked out, {line: the comments on it}, where each line starts)"""
+    out, notes, starts = list(text), {}, [0] + [m.end() for m in re.finditer("\n", text)]
+    i, depth, templates = 0, 0, []                             # templates: how deep the brackets were at each open ${
+
+    def blank(a, b, fill="_"):
+        for k in range(a, min(b, len(text))):
+            if text[k] != "\n":
+                out[k] = fill
+
+    while i < len(text):
+        c, two = text[i], text[i:i + 2]
+        if two in ("//", "/*"):
+            end = text.find("\n" if two == "//" else "*/", i + 2)
+            end = len(text) if end < 0 else end + (0 if two == "//" else 2)
+            for n, part in enumerate(text[i:end].split("\n"), bisect.bisect_right(starts, i)):
+                notes[n] = notes.get(n, "") + part
+            blank(i, end, " ")
+            i = end
+        elif c in "'\"":
+            m = re.compile(r"(?:\\.|[^\\\n%s])*%s" % (c, c), re.S).match(text, i + 1)
+            if m:                                              # otherwise an apostrophe in the text of a page
+                blank(i + 1, m.end() - 1)
+            i = m.end() if m else i + 1
+        elif c == "/" and REGEX_AFTER.search("".join(out[max(0, i - 40):i])):
+            m = re.compile(r"(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/").match(text, i + 1)
+            if m:
+                blank(i + 1, m.end() - 1)
+            i = m.end() if m else i + 1
+        elif c == "`" or (c == "}" and templates and depth == templates[-1]):
+            if c == "}":
+                templates.pop()
+            m = re.compile(r"(?:\\.|\$(?!\{)|[^\\`$])*", re.S).match(text, i + 1)
+            blank(i + 1, m.end())
+            if text.startswith("${", m.end()):
+                templates.append(depth)
+                i = m.end() + 2
+            else:
+                i = m.end() + 1
+        else:
+            depth += (c == "{") - (c == "}")
+            i += 1
+    return "".join(out), notes, starts
+
+
+# ---------------------------------------------------------------- what a change adds
+
+SCRIPTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+TESTS = re.compile(r"(^|/)(tests?|testing|__tests__|spec|e2e|fixtures?)/|(^|/)(test_[^/]*|conftest)\.py$|_test\.\w+$|\.(test|spec)\.\w+$")
+
+
+class GitError(Exception):
+    pass
+
+
+def git(repo, *args):
+    run = subprocess.run(["git", *args], cwd=repo, capture_output=True, encoding="utf-8", errors="replace")
+    if run.returncode:
+        raise GitError(run.stderr.strip() or "git %s failed" % args[0])
+    return run.stdout
+
+
+def changes(repo, base, tip="HEAD", strict=False, tests=False):
+    """The new handlers that hide a failure, between the point where tip left base and tip."""
+    found, unread, read = [], [], 0
+    for path, new in sorted(_added_lines(repo, base, tip).items()):
+        if path.endswith(".min.js") or (TESTS.search(path) and not tests):
+            continue
+        look = python_handlers if path.endswith(".py") else script_handlers
+        try:
+            handlers = look(git(repo, "show", "%s:%s" % (tip, path)), new, strict)
+        except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+            unread.append(path)
+            continue
+        read += 1
+        found += [Found(path, h) for h in handlers]
+    return Changes(found, unread, read)
+
+
+def _added_lines(repo, base, tip):
+    """{path: the numbers of the lines that are new in tip}"""
+    out, path, skip = {}, None, 0
+    diff = git(repo, "-c", "core.quotepath=off", "diff", "-U0", "-M", "--no-color", "--no-ext-diff", "--diff-filter=AMR",
+               "--src-prefix=a/", "--dst-prefix=b/", "%s...%s" % (base, tip), "--", "*.py", *("*" + s for s in SCRIPTS))
+    for line in diff.split("\n"):
+        if skip:                                               # the changed lines themselves, whatever they look like
+            skip -= not line.startswith("\\")
+        elif line.startswith("+++ b/"):
+            path = line[6:].rstrip("\t")
+        elif line.startswith("@@"):
+            old, first, count = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))?", line).groups()
+            count = int(count or 1)
+            out.setdefault(path, set()).update(range(int(first), int(first) + count))
+            skip = int(old or 1) + count
+    return out
+
+
+# ---------------------------------------------------------------- a fix and its two tests
+
+RED, STILL = "Red-without-fix", "Still-works"
+FIX = r"([\w ./-]{1,30}: )?(bug ?fix|hot ?fix|fix(es|ed)?)\b(?!-)"
+MISSING = re.compile(r"ImportError|ModuleNotFoundError|NameError|AttributeError: (module|type object)|Cannot find module|is not a function|is not defined")
+
+Fix = namedtuple("Fix", "commit subject wrong proof tests")   # wrong, proof: sentences. tests: it changes a test file
+
+
+def fixes(repo, base, tip="HEAD", word=FIX, command=None, seconds=300):
+    """Every fix between base and tip, with what is wrong with its two tests. command: run them, with the fix and without."""
+    out = []
+    for commit in git(repo, "rev-list", "--reverse", "--no-merges", "%s..%s" % (base, tip)).split():
+        subject, _, body = git(repo, "show", "-s", "--format=%B", commit).partition("\n")
+        if re.match(word, subject, re.I):
+            named, wrong = _named(repo, commit, body)
+            proof = []
+            if command and not wrong:
+                wrong, proof = _prove(repo, commit, named, command, seconds)
+            out.append(Fix(commit, subject, wrong, proof, any(TESTS.search(p) for _, p in _touched(repo, commit))))
+    return out
+
+
+def _named(repo, commit, body):
+    """-> ({RED: (file, name), STILL: (file, name)}, what is wrong with them)"""
+    named, wrong = {}, []
+    for what in (RED, STILL):
+        m = re.search(r"^%s:\s*(\S+?)::(.+?)\s*$" % what, body, re.M)
+        if not m:
+            wrong.append('no line "%s: path/to/test::name"' % what)
+        elif not _is_there(repo, commit, *m.groups()):
+            wrong.append("there is no %s::%s" % m.groups())
+        else:
+            named[what] = m.groups()
+    if len(named) == 2 and named[RED] == named[STILL]:
+        wrong.append("it names the same test twice: one has to see the fault, the other what the fix could have broken")
+    return named, wrong
+
+
+def _is_there(repo, commit, path, name):
+    """The file is in this commit, and the name of the test is in the file (Class.test_x and test_x[case] as test_x)."""
+    try:
+        text = git(repo, "show", "%s:%s" % (commit, path))
+    except GitError:
+        return False
+    last = re.split(r"::|\.", name)[-1].split("[")[0]
+    return not name.startswith("-") and (name in text or bool(re.search(r"\b%s\b" % re.escape(last), text)))
+
+
+def _touched(repo, commit):
+    """[(A added, D deleted or M changed, path)] of this commit"""
+    parts = git(repo, "show", "--format=", "--no-renames", "--name-status", "-z", commit).split("\0")
+    return list(zip(parts[::2], parts[1::2]))
+
+
+def _prove(repo, commit, named, command, seconds):
+    """Runs both tests as they are, takes the fix out in a copy, and runs them again. -> (what is wrong, what is proved)"""
+    code = [(how, path) for how, path in _touched(repo, commit) if not TESTS.search(path)]
+    if not code:
+        return ["it changes nothing but tests, so there is no fix to take out"], []
+    red, still = ("%s::%s" % named[what] for what in (RED, STILL))
+    with _copy(repo, commit) as copy:
+        wrong = ["%s is red with the fix in" % name for what, name in ((RED, red), (STILL, still))
+                 if _run(copy, command, named[what], seconds)[0]]
+        if wrong:
+            return wrong, []
+        for how, path in code:
+            if how == "A":
+                os.remove(os.path.join(copy, path))
+            else:
+                git(copy, "checkout", "-q", commit + "~1", "--", path)
+        failed, said = _run(copy, command, named[RED], seconds)
+        if not failed:
+            wrong.append("%s stays green without the fix, so it would not have caught the fault" % red)
+        elif MISSING.search(said):
+            wrong.append("%s is red only because something new is missing without the fix, so it never saw the fault" % red)
+        if _run(copy, command, named[STILL], seconds)[0]:
+            wrong.append("%s was red before the fix too, so it does not show that something still works" % still)
+    return wrong, [] if wrong else ["proved: %s goes red without the fix, %s stays green" % (red, still)]
+
+
+@contextlib.contextmanager
+def _copy(repo, commit):
+    """A second working folder at this commit, away from the one you work in, and gone afterwards."""
+    home = tempfile.mkdtemp(prefix="who-sees-it-")
+    copy = os.path.join(home, "copy")
+    try:
+        git(repo, "worktree", "add", "-q", "--detach", copy, commit)
+        yield copy
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+        git(repo, "worktree", "prune")
+
+
+def _run(copy, command, test, seconds):
+    """Runs one test. -> (it failed, what it printed). There is no shell: a commit message cannot smuggle a command in."""
+    words = {"{test}": "%s::%s" % test, "{file}": test[0], "{name}": test[1]}
+    args = [re.sub(r"\{(test|file|name)\}", lambda m: words[m.group(0)], a) for a in shlex.split(command)]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")        # a kept .pyc could still hold the fix
+    try:
+        run = subprocess.run(args, cwd=copy, env=env, timeout=seconds, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return True, "not finished after %d seconds" % seconds
+    return run.returncode != 0, run.stdout
+
+
+# ---------------------------------------------------------------- the command
+
+HOW_TO_ANSWER = """Make the failure visible, or write in the handler who sees it, or why nobody needs to:
+    seen: the status page says "sync failed"
+    quiet: only the hint is missing, the button still works"""
+
+
+def _many(n, thing):
+    return "%d %s%s" % (n, thing, "" if n == 1 else "s")
+
+
+def show_changes(got):
+    """Prints them. -> the exit code: 0 nothing hidden, 1 something hidden, 2 a file could not be read."""
+    asked = [f for f in got.found if not f.handler.reason]
+    given = [f for f in got.found if f.handler.reason]
+    for path, h in asked:
+        print("%s:%d  %s  (%s)" % (path, h.line, h.head[:100], h.why))
+    if asked:
+        print("\n%s nobody would see (%s read)\n%s" % (_many(len(asked), "new error handler"), _many(got.read, "file"), HOW_TO_ANSWER))
+    elif not given and not got.unread:
+        print("who-sees-it: no new error handler hides its failure (%s read)" % _many(got.read, "file"))
+    if given:
+        print("%s%s with a reason. Whoever reads the change, read these too:" % ("\n" if asked else "", _many(len(given), "new error handler")))
+    for path, h in given:
+        print("%s:%d  %s" % (path, h.line, h.reason))
+    for path in got.unread:
+        print("could not read %s" % path)
+    return 2 if got.unread else 1 if asked else 0
+
+
+def show_fixes(got):
+    """Prints them. -> the exit code: 0 when every fix has its two tests (and is proved, when that was asked), else 1."""
+    for fix in got:
+        if fix.wrong or fix.proof:
+            print("\n    ".join(["%s  %s" % (fix.commit[:9], fix.subject[:90])] + (fix.wrong or fix.proof)))
+    bad = [f for f in got if f.wrong]
+    if len(got) == 1 and not bad:
+        print("who-sees-it: 1 fix: names both tests")
+    else:
+        print("who-sees-it: %s%s: %d name both tests, %d do not. %d of all changes no test file" % (
+            len(got), " fix" if len(got) == 1 else " fixes", len(got) - len(bad), len(bad), sum(not f.tests for f in got)))
+    return 1 if bad else 0
+
+
+def main(argv=None):
+    ask = argparse.ArgumentParser(prog="who_sees_it.py", description="When this fails, who sees it? Reads a change, not a whole project.")
+    sub = ask.add_subparsers(dest="what", required=True)
+    one = sub.add_parser("catches", help="new error handlers that hide the failure")
+    one.add_argument("base", help="the branch or commit the change started from, for example main")
+    one.add_argument("tip", nargs="?", default="HEAD", help="the change (default: HEAD)")
+    one.add_argument("--strict", action="store_true", help="ask about narrow errors too (KeyError), and count no log line as seen")
+    one.add_argument("--tests", action="store_true", help="read test files too")
+    two = sub.add_parser("fixes", help="fixes that do not name their two tests")
+    two.add_argument("base", help="as above")
+    two.add_argument("tip", nargs="?", default="HEAD", help="as above")
+    two.add_argument("--word", default=FIX, metavar="REGEX", help="how the first line of a fix starts (default: fix, fixes, fixed, bugfix, hotfix)")
+    two.add_argument("--prove", metavar="COMMAND", help='run the tests, with the fix and without: "python -m pytest -q {test}" or "npx jest {file} -t {name}"')
+    two.add_argument("--seconds", type=int, default=300, help="how long one test may take (default: 300)")
+    given = ask.parse_args(argv)
+    try:
+        if given.what == "fixes":
+            return show_fixes(fixes(".", given.base, given.tip, given.word, given.prove, given.seconds))
+        return show_changes(changes(".", given.base, given.tip, given.strict, given.tests))
+    except GitError as e:
+        print("who-sees-it: git says: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
