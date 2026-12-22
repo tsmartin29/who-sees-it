@@ -83,6 +83,23 @@ class SomebodySeesIt(unittest.TestCase):
         self.assertEqual(why(catch(" console.error(e); "), strict=True), ["writes an error line"])
 
 
+class NothingToTell(unittest.TestCase):
+    def test_reading_something_that_may_be_wrong(self):
+        """In JavaScript a catch cannot say which error it expects. When all it surrounds is reading a text, that says it."""
+        for text in ("try { return new URL(u).protocol === 'https:'; } catch { return false; }", "try { return JSON.parse(t.trim()); } catch (e) { return {}; }",
+                     "try { new RegExp(p); } catch { ok = false; }"):
+            with self.subTest(text=text):
+                self.assertEqual(why(text + "\n"), [])
+        self.assertEqual(why("try { save(JSON.parse(t)); } catch (e) {}\n"), ["does nothing"])
+        self.assertEqual(why("try { return JSON.parse(t); } catch (e) { return {}; }\n", strict=True), ["returns {}"])
+
+    def test_cleaning_up(self):
+        for text in ("try { socket.close(); } catch {}", "try { a.disconnect(); b.stop(); } catch (e) {}", "await reader.cancel().catch(() => {});", "conn.close(1000, 'bye').catch(noop);"):
+            with self.subTest(text=text):
+                self.assertEqual(why(text + "\n"), [])
+        self.assertEqual(why("try { socket.send(b); socket.close(); } catch {}\n"), ["does nothing"])
+
+
 class NotAHandlerAtAll(unittest.TestCase):
     def test_in_a_comment_or_a_string(self):
         for text in ("// try {} catch (e) {}\n", "/* catch (e) {} */\n", "const s = 'catch (e) {}';\n", "const s = `catch (e) {}`;\n",

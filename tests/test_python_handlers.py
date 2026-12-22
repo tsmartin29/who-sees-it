@@ -106,12 +106,38 @@ class SomebodySeesIt(unittest.TestCase):
         self.assertEqual(why(handler("return fallback")), [])
 
 
+    def test_the_next_step_raises(self):
+        text = "def check(x):\n    try:\n        return one(x)\n    except OSError:\n        pass\n    %s\n"
+        self.assertEqual(why(text % "raise Refused(x)"), [])
+        self.assertEqual(why(text % "return two(x)"), ["does nothing"])
+
+    def test_the_next_step_is_only_looked_at_when_the_handler_goes_on_to_it(self):
+        self.assertEqual(why("try:\n    one()\nexcept OSError:\n    return None\nraise Refused()\n"), ["returns None"])
+
+
+class CleaningUp(unittest.TestCase):
+    """What was to be closed or deleted may be gone already."""
+
+    def test_only_cleaning_up(self):
+        for step in ("sock.close()", "os.unlink(path)", "path.parent.rmdir()", "await writer.wait_closed()", "a.cancel()\n        b.stop()"):
+            with self.subTest(step=step):
+                self.assertEqual(why("async def f():\n    try:\n        %s\n    except OSError:\n        pass\n" % step), [])
+        self.assertEqual(why("with suppress(Exception):\n    sock.close()\n"), [])
+
+    def test_cleaning_up_and_something_else(self):
+        self.assertEqual(why("try:\n    sock.send(b)\n    sock.close()\nexcept OSError:\n    pass\n"), ["does nothing"])
+        self.assertEqual(why("with suppress(Exception):\n    done = sock.close()\n"), ["suppress() drops it"])
+
+    def test_strict_asks_all_the_same(self):
+        self.assertEqual(why("with suppress(Exception):\n    sock.close()\n", strict=True), ["suppress() drops it"])
+
+
 class TheNameOfTheErrorIsTheReason(unittest.TestCase):
     """`except KeyError: return None` says itself what was expected. Such narrow ones are only asked about with --strict."""
 
     def test_narrow_names_are_left_alone(self):
         for clause in ("except KeyError:", "except (ValueError, IndexError):", "except ImportError as e:",
-                       "except queue.Empty:", "except asyncio.CancelledError:", "except User.DoesNotExist:",
+                       "except queue.Empty:", "except json.JSONDecodeError:", "except asyncio.CancelledError:", "except User.DoesNotExist:",
                        "except errors.PageNotFoundError:"):
             with self.subTest(clause=clause):
                 self.assertEqual(why(handler("pass", clause)), [])
@@ -191,6 +217,16 @@ class AnyCommentAsAReason(unittest.TestCase):
                         "# TODO: tell the user about this", "# pragma: no cover on this line", "# nosec B110 on this very line"):
             with self.subTest(comment=comment):
                 self.assertEqual(self.reasons(comment), [None])
+
+    def test_a_comment_above_the_try(self):
+        text = "# the adapter may not know this one yet\ntry:\n    ask()\nexcept OSError:\n    pass\n"
+        self.assertEqual([h.reason for h in tool.python_handlers(text, comments=True)], ['"the adapter may not know this one yet"'])
+
+    def test_the_docstring_says_what_comes_back(self):
+        text = 'def names(x):\n    """The names on the device.\n\n    Returns None when it cannot be reached.\n    """\n    try:\n        return ask(x)\n    except OSError:\n        return None\n'
+        self.assertEqual([h.reason for h in tool.python_handlers(text, comments=True)], ['"Returns None when it cannot be reached."'])
+        self.assertEqual([h.reason for h in tool.python_handlers(text.replace("Returns None", "Gives up"), comments=True)], [None])
+        self.assertEqual([h.reason for h in tool.python_handlers(text)], [None])
 
     def test_not_unless_it_is_asked_for(self):
         self.assertEqual([h.reason for h in tool.python_handlers(handler("pass  # the file may be gone by now"))], [None])

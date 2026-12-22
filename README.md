@@ -124,4 +124,4 @@ PENDING
 python3 -m unittest discover -s tests
 ```
 
-119 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+130 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.

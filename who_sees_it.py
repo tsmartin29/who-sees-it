@@ -26,13 +26,17 @@ NO_REASON = re.compile(r"\s*(noqa|type: ?ignore|pylint|pragma|nosec|mypy|pyright
 # `except KeyError: return None` says itself what was expected. These are only asked about with --strict.
 NARROW = {
     "AttributeError", "CancelledError", "EOFError", "Empty", "FileExistsError", "FileNotFoundError", "Full",
-    "GeneratorExit", "ImportError", "IndexError", "KeyError", "KeyboardInterrupt", "LookupError",
+    "GeneratorExit", "ImportError", "IndexError", "JSONDecodeError", "KeyError", "KeyboardInterrupt", "LookupError",
     "ModuleNotFoundError", "NameError", "NotImplementedError", "ProcessLookupError", "StopAsyncIteration",
     "StopIteration", "TypeError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError", "ValueError",
     "ZeroDivisionError",
 }
 NARROW_ENDINGS = ("NotFound", "NotFoundError", "DoesNotExist")
 COMMENT_STARTS = ("#", "//", "/*", "*")
+
+# What was to be closed or deleted may be gone already. Nobody is told, and nobody needs to be.
+CLEAN_UP = {"abort", "aclose", "cancel", "cleanup", "close", "destroy", "disconnect", "kill", "release", "remove", "rmdir", "rmtree",
+            "shutdown", "stop", "terminate", "unlink", "unsubscribe", "wait_closed"}
 
 QUIET_LEVELS = {"debug": "a debug line", "info": "an info line"}
 SEEN_LEVELS = {"warning": "a warning line", "warn": "a warning line", "error": "an error line",
@@ -43,23 +47,56 @@ SEEN_LEVELS = {"warning": "a warning line", "warn": "a warning line", "error": "
 
 def python_handlers(text, new=None, strict=False, comments=False):
     """The error handlers in this Python file that hide the failure, in the order of the file.
-    new: only those with one of these line numbers in them. strict: narrow errors and log lines are asked about too.
+    new: only those with one of these line numbers in them. strict: narrow errors, clean-up and log lines are asked about too.
     comments: any comment of four words or more is taken for a reason."""
-    lines, notes, found = text.split("\n"), _comments(text), []
-    for node in ast.walk(ast.parse(text)):
+    lines, notes, found, tree = text.split("\n"), _comments(text), [], ast.parse(text)
+    around = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler):
-            errors, last, why = node.type, node.end_lineno, _quiet(node.body, strict)
+            errors, last, why, tried = node.type, node.end_lineno, _quiet(node.body, strict), around[node].body
+            if why == "does nothing" and isinstance(_next_step(around[node], around), ast.Raise):
+                continue                                       # it is raised one step later
         elif isinstance(node, (ast.With, ast.AsyncWith)) and _suppress(node):
-            errors, last, why = _suppress(node), max(node.lineno, node.body[0].lineno - 1), "suppress() drops it"
+            errors, last, why, tried = _suppress(node), max(node.lineno, node.body[0].lineno - 1), "suppress() drops it", node.body
         else:
             continue
-        if why is None or (_narrow(errors) and not strict):
+        if why is None or not strict and (_narrow(errors) or all(_cleans_up(step) for step in tried)):
             continue
         if new is None or not new.isdisjoint(range(node.lineno, last + 1)):
             under = [last + 1] if _indent(lines, last + 1) > node.col_offset else []
+            above = around[node].lineno - 1 if comments and isinstance(node, ast.ExceptHandler) else 0
+            reason = _reason(node.lineno, last, lines, notes, comments, under, above)
+            if comments and not reason:
+                reason = _docstring_says(node, around)
             head = lines[node.lineno - 1].replace(notes.get(node.lineno, "\0"), "").strip()
-            found.append(Handler(node.lineno, head, why, _reason(node.lineno, last, lines, notes, comments, under)))
+            found.append(Handler(node.lineno, head, why, reason))
     return sorted(found, key=lambda h: h.line)
+
+
+def _next_step(node, around):
+    """The step after this one in the same block, or None."""
+    for name in ("body", "orelse", "finalbody"):
+        block = getattr(around.get(node), name, None)
+        if isinstance(block, list) and node in block[:-1]:
+            return block[block.index(node) + 1]
+    return None
+
+
+def _cleans_up(step):
+    call = step.value if isinstance(step, ast.Expr) else None
+    call = call.value if isinstance(call, ast.Await) else call
+    return isinstance(call, ast.Call) and _name(call.func) in CLEAN_UP
+
+
+def _docstring_says(node, around):
+    """The sentence in the docstring of the function that names what comes back, for example "Returns None when ..."."""
+    back = {ast.unparse(s.value) if s.value else "None" for s in getattr(node, "body", ()) if isinstance(s, ast.Return)}
+    while node is not None and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        node = around.get(node)
+    for sentence in re.split(r"(?<=[.!?])\s+|\n\s*\n", (node and ast.get_docstring(node)) or ""):
+        if back & set(re.findall(r"\w+", sentence)) and len(sentence.split()) > 3:
+            return '"%s"' % " ".join(sentence.split())
+    return None
 
 
 def _comments(text):
@@ -74,10 +111,13 @@ def _indent(lines, n):
     return len(line) - len(line.lstrip()) if line.lstrip().startswith(COMMENT_STARTS) else -1
 
 
-def _reason(first, last, lines, notes, any_comment=False, under=()):
-    """The reason given on the handler's own lines, on a comment line right above it, or on a line in `under`."""
-    above = [first - 1] if _indent(lines, first - 1) >= 0 else []
-    given = [notes[n] for n in [*above, *range(first, last + 1), *under] if n in notes]
+def _reason(first, last, lines, notes, any_comment=False, under=(), above=0):
+    """The reason given on the handler's own lines, on a comment line right above it, on a line in `under`, or on the comment lines that end at `above`."""
+    over = [first - 1] if _indent(lines, first - 1) >= 0 else []
+    while _indent(lines, above) >= 0:
+        over.insert(0, above)
+        above -= 1
+    given = [notes[n] for n in [*over, *range(first, last + 1), *under] if n in notes]
     for note in given:
         m = REASON.search(note)
         if m:
@@ -179,6 +219,8 @@ LEAVE = re.compile(r"(continue|break)\b[^;\n]*")
 SET = re.compile(r"([\w$]+)\s*=\s*(%s)" % VALUE + END)
 CONSOLE = re.compile(r"(?:window\.)?console\.(\w+)\s*\(")
 QUIET_CONSOLE = dict(QUIET_LEVELS, log="a log line", trace="a debug line", dir="a log line")
+READS = {"URL", "URLSearchParams", "RegExp", "parse", "decodeURI", "decodeURIComponent", "atob", "BigInt"}
+TEXT_ONLY = {"String", "Number", "Boolean", "endsWith", "includes", "replace", "slice", "split", "startsWith", "test", "toLowerCase", "trim"}
 REGEX_AFTER = re.compile(r"(?:^|[(,=:\[!&|?{;+\-*%~^]|=>|\b(?:return|typeof|case|in|of|void|throw|new|else|do|await|yield))\s*$")
 
 
@@ -187,6 +229,8 @@ def script_handlers(text, new=None, strict=False, comments=False):
     code, notes, starts = _code_only(text)
     lines, found = text.split("\n"), []
     for m in [*CATCH.finditer(code), *PROMISE.finditer(code)]:
+        if not strict and _nothing_to_tell(code[:m.start()], m.re is PROMISE):
+            continue
         end = _closing(code, m.end() - 1)
         inside = code[m.end():end]
         why = _quiet_script(inside, strict) if code[m.end() - 1] == "{" else _quiet_function(inside, strict)
@@ -195,6 +239,25 @@ def script_handlers(text, new=None, strict=False, comments=False):
             head = " ".join(code[m.start():end + 1].split("\n")[0].split())
             found.append(Handler(first, head, why, _reason(first, last, lines, notes, comments)))
     return sorted(found, key=lambda h: h.line)
+
+
+def _nothing_to_tell(before, promise):
+    """What failed is only cleaning up, or only reading a text that may be wrong: JavaScript cannot say `catch (SyntaxError)`."""
+    if promise:
+        m = re.search(r"\.(\w+)\s*%s\s*$" % ARGS, before)
+        return bool(m) and m.group(1) in CLEAN_UP
+    before = before.rstrip()
+    depth, at = 0, len(before)
+    while at and (depth or at == len(before)):                 # back to where the try block opens
+        at -= 1
+        depth += (before[at] == "}") - (before[at] == "{")
+    if not re.search(r"\btry\s*$", before[:at]):
+        return False
+    tried = before[at + 1:-1]
+    calls = set(re.findall(r"([\w$]+)\s*\(", tried))
+    steps = [s for s in re.split(r"[;\n]", tried) if s.strip()]
+    return bool(calls & READS) and calls <= READS | TEXT_ONLY or bool(steps) and all(
+        re.match(r"\s*(await\s+)?[\w$.?!]*?\b(%s)\s*\(" % "|".join(CLEAN_UP), s) for s in steps)
 
 
 def _closing(code, at):
@@ -309,11 +372,15 @@ def git(repo, *args):
     return run.stdout
 
 
+NOT_YOURS = re.compile(r"(^|/)(vendors?|third[_-]party|node_modules|bower_components|dist)/|\.min\.js$")
+TEXTS = re.compile(r"(^|/)docs?/|\.(md|mdx|markdown|rst|adoc|txt|po|pot)$", re.I)
+
+
 def changes(repo, base, tip="HEAD", strict=False, tests=False, comments=False):
     """The new handlers that hide a failure, between the point where tip left base and tip."""
     found, unread, read = [], [], 0
     for path, new in sorted(_added_lines(repo, base, tip).items()):
-        if path.endswith(".min.js") or (TESTS.search(path) and not tests):
+        if NOT_YOURS.search(path) or (TESTS.search(path) and not tests):
             continue
         look = python_handlers if path.endswith(".py") else script_handlers
         try:
@@ -358,7 +425,7 @@ def fixes(repo, base, tip="HEAD", word=FIX, command=None, seconds=300):
     out = []
     for commit in git(repo, "rev-list", "--reverse", "--no-merges", "%s..%s" % (base, tip)).split():
         subject, _, body = git(repo, "show", "-s", "--format=%B", commit).partition("\n")
-        if re.match(word, subject, re.I):
+        if re.match(word, subject, re.I) and not all(TEXTS.search(p) for _, p in _touched(repo, commit) or [("M", "")]):
             named, wrong = _named(repo, commit, body)
             proof = []
             if command and not wrong:

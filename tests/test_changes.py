@@ -67,6 +67,12 @@ class OnlyWhatIsNew(unittest.TestCase):
         self.repo.commit()
         self.assertEqual(self.found(), [])
 
+    def test_other_peoples_code_is_not_read(self):
+        for path in ("static/vendor/jquery/jquery.js", "third_party/a.py", "web/node_modules/b/c.js", "dist/d.js", "vendors/e.ts"):
+            self.repo.write(path, SILENT % "x" if path.endswith(".py") else "load().catch(() => {});\n")
+        self.repo.commit()
+        self.assertEqual(self.found(), [])
+
     def test_a_packed_script_is_not_read(self):
         self.repo.write("page.min.js", "load().catch(()=>{});\n")
         self.repo.commit()

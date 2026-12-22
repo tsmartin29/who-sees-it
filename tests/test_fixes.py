@@ -99,6 +99,13 @@ class AFixNamesTwoTests(WithARepo):
         self.repo.git("merge", "-q", "--no-ff", "-m", "fix: join the side", "side")
         self.assertEqual(self.check()[0], 0)
 
+    def test_a_fix_in_the_documentation_needs_no_test(self):
+        self.repo.write("README.md", "The clock\n")
+        self.repo.write("docs/clock.txt", "The clock\n")
+        self.repo.commit("fix: a typo")
+        self.assertEqual(self.check()[0], 0)
+        self.assertIn("0 fixes", self.check()[1])
+
     def test_your_own_word_for_a_fix(self):
         self.repo.commit("SAFETY: the clock")
         self.assertEqual(self.check()[0], 0)
