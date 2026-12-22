@@ -21,6 +21,7 @@ Changes = namedtuple("Changes", "found unread read")         # unread: files it 
 
 # A reason has to be a sentence: which screen, log or person shows the failure, or why nobody needs to know.
 REASON = re.compile(r"\b(seen|quiet):\s*(\S+(?:\s+\S+){2,})")
+NO_REASON = re.compile(r"\s*(noqa|type: ?ignore|pylint|pragma|nosec|mypy|pyright|ruff|fmt|isort|eslint|@ts-|ts-|prettier|istanbul|c8|biome|todo|fixme|xxx|hack)\b", re.I)
 
 # `except KeyError: return None` says itself what was expected. These are only asked about with --strict.
 NARROW = {
@@ -40,9 +41,10 @@ SEEN_LEVELS = {"warning": "a warning line", "warn": "a warning line", "error": "
 
 # ---------------------------------------------------------------- Python
 
-def python_handlers(text, new=None, strict=False):
+def python_handlers(text, new=None, strict=False, comments=False):
     """The error handlers in this Python file that hide the failure, in the order of the file.
-    new: only those with one of these line numbers in them. strict: narrow errors and log lines are asked about too."""
+    new: only those with one of these line numbers in them. strict: narrow errors and log lines are asked about too.
+    comments: any comment of four words or more is taken for a reason."""
     lines, notes, found = text.split("\n"), _comments(text), []
     for node in ast.walk(ast.parse(text)):
         if isinstance(node, ast.ExceptHandler):
@@ -55,7 +57,8 @@ def python_handlers(text, new=None, strict=False):
             continue
         if new is None or not new.isdisjoint(range(node.lineno, last + 1)):
             under = [last + 1] if _indent(lines, last + 1) > node.col_offset else []
-            found.append(Handler(node.lineno, lines[node.lineno - 1].strip(), why, _reason(node.lineno, last, lines, notes, under)))
+            head = lines[node.lineno - 1].replace(notes.get(node.lineno, "\0"), "").strip()
+            found.append(Handler(node.lineno, head, why, _reason(node.lineno, last, lines, notes, comments, under)))
     return sorted(found, key=lambda h: h.line)
 
 
@@ -71,14 +74,17 @@ def _indent(lines, n):
     return len(line) - len(line.lstrip()) if line.lstrip().startswith(COMMENT_STARTS) else -1
 
 
-def _reason(first, last, lines, notes, under=()):
+def _reason(first, last, lines, notes, any_comment=False, under=()):
     """The reason given on the handler's own lines, on a comment line right above it, or on a line in `under`."""
     above = [first - 1] if _indent(lines, first - 1) >= 0 else []
-    for n in [*above, *range(first, last + 1), *under]:
-        m = REASON.search(notes.get(n, ""))
+    given = [notes[n] for n in [*above, *range(first, last + 1), *under] if n in notes]
+    for note in given:
+        m = REASON.search(note)
         if m:
             return "%s: %s" % (m.group(1), m.group(2).replace("*/", "").strip())
-    return None
+    said = [re.sub(r"^\s*(#+|//+|/\*+|\*)|\*/\s*$", "", note) for note in given]
+    said = " ".join(" ".join(s for s in said if not NO_REASON.match(s)).split())
+    return '"%s"' % said if any_comment and len(said.split()) > 3 else None
 
 
 def _suppress(node):
@@ -176,7 +182,7 @@ QUIET_CONSOLE = dict(QUIET_LEVELS, log="a log line", trace="a debug line", dir="
 REGEX_AFTER = re.compile(r"(?:^|[(,=:\[!&|?{;+\-*%~^]|=>|\b(?:return|typeof|case|in|of|void|throw|new|else|do|await|yield))\s*$")
 
 
-def script_handlers(text, new=None, strict=False):
+def script_handlers(text, new=None, strict=False, comments=False):
     """The same for a JavaScript or TypeScript file: catch blocks, and what is given to .catch() of a promise."""
     code, notes, starts = _code_only(text)
     lines, found = text.split("\n"), []
@@ -186,7 +192,8 @@ def script_handlers(text, new=None, strict=False):
         why = _quiet_script(inside, strict) if code[m.end() - 1] == "{" else _quiet_function(inside, strict)
         first, last = bisect.bisect_right(starts, m.start()), bisect.bisect_right(starts, end)
         if why and (new is None or not new.isdisjoint(range(first, last + 1))):
-            found.append(Handler(first, lines[first - 1].strip(), why, _reason(first, last, lines, notes)))
+            head = " ".join(code[m.start():end + 1].split("\n")[0].split())
+            found.append(Handler(first, head, why, _reason(first, last, lines, notes, comments)))
     return sorted(found, key=lambda h: h.line)
 
 
@@ -302,7 +309,7 @@ def git(repo, *args):
     return run.stdout
 
 
-def changes(repo, base, tip="HEAD", strict=False, tests=False):
+def changes(repo, base, tip="HEAD", strict=False, tests=False, comments=False):
     """The new handlers that hide a failure, between the point where tip left base and tip."""
     found, unread, read = [], [], 0
     for path, new in sorted(_added_lines(repo, base, tip).items()):
@@ -310,7 +317,7 @@ def changes(repo, base, tip="HEAD", strict=False, tests=False):
             continue
         look = python_handlers if path.endswith(".py") else script_handlers
         try:
-            handlers = look(git(repo, "show", "%s:%s" % (tip, path)), new, strict)
+            handlers = look(git(repo, "show", "%s:%s" % (tip, path)), new, strict, comments)
         except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
             unread.append(path)
             continue
@@ -496,6 +503,7 @@ def main(argv=None):
     one.add_argument("tip", nargs="?", default="HEAD", help="the change (default: HEAD)")
     one.add_argument("--strict", action="store_true", help="ask about narrow errors too (KeyError), and count no log line as seen")
     one.add_argument("--tests", action="store_true", help="read test files too")
+    one.add_argument("--comments", action="store_true", help='take any comment of four words or more for a reason, not only "seen:" and "quiet:"')
     two = sub.add_parser("fixes", help="fixes that do not name their two tests")
     two.add_argument("base", help="as above")
     two.add_argument("tip", nargs="?", default="HEAD", help="as above")
@@ -506,7 +514,7 @@ def main(argv=None):
     try:
         if given.what == "fixes":
             return show_fixes(fixes(".", given.base, given.tip, given.word, given.prove, given.seconds), bool(given.prove))
-        return show_changes(changes(".", given.base, given.tip, given.strict, given.tests))
+        return show_changes(changes(".", given.base, given.tip, given.strict, given.tests, given.comments))
     except GitError as e:
         print("who-sees-it: git says: %s" % e, file=sys.stderr)
         return 2

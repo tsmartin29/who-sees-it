@@ -52,7 +52,7 @@ The check passes, and it prints that sentence for whoever reviews the change. On
 | `with suppress(Exception):` | a message or a variable is returned |
 | `.catch(() => {})` on a promise | narrow errors such as `KeyError` or `FileNotFoundError`, whose name says what was expected |
 
-`--strict` also asks about narrow errors and counts no log line as seen. Test files are skipped unless you add `--tests`. Only handlers with a new or changed line are read, so an old project can start today.
+`--strict` also asks about narrow errors and counts no log line as seen. `--comments` takes any comment of four words or more for a reason, for a project that does not use the two words yet. Test files are skipped unless you add `--tests`. Only handlers with a new or changed line are read, so an old project can start today.
 
 ## A fix and its two tests
 
@@ -124,4 +124,4 @@ PENDING
 python3 -m unittest discover -s tests
 ```
 
-111 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+119 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.

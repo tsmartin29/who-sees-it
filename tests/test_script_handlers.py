@@ -131,11 +131,22 @@ class AReason(unittest.TestCase):
         self.assertEqual(self.reasons(catch(" /* quiet: ok */ ")), [None])
 
 
+    def test_any_comment_when_that_is_asked_for(self):
+        for text in ("try { a() } catch (e) { /* the file may be gone by now */ }\n", "try {\n  a()\n} catch (e) {\n  // the file may be\n  // gone by now\n}\n"):
+            with self.subTest(text=text):
+                self.assertEqual([h.reason for h in tool.script_handlers(text, comments=True)], ['"the file may be gone by now"'])
+        self.assertEqual([h.reason for h in tool.script_handlers("try { a() } catch (e) { /* eslint-disable-line no-empty -- it is fine */ }\n", comments=True)], [None])
+
+
 class WhereItLooks(unittest.TestCase):
     TWO = catch("\n    // ignore\n  ") + "load().catch(() => {});\n"        # handlers on lines 4 and 8
 
     def test_line_numbers(self):
         self.assertEqual([h.line for h in tool.script_handlers(self.TWO)], [4, 8])
+
+    def test_the_head_is_the_handler_and_not_what_stands_before_it(self):
+        self.assertEqual([h.head for h in tool.script_handlers("if (field(at) && host.contains(at)) try { go(at) } catch (e) { /* no */ }\nload(1, 2, 3).catch(() => {\n});\n")],
+                         ["catch (e) { }", ".catch(() => {"])
 
     def test_only_handlers_with_a_new_line(self):
         self.assertEqual([h.line for h in tool.script_handlers(self.TWO, new={5})], [4])

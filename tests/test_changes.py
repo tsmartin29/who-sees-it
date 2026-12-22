@@ -119,6 +119,14 @@ class TheCommand(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("app/hint.py:4  quiet: only the hint is missing", said)
 
+    def test_any_comment_as_a_reason(self):
+        self.repo.write("app/hint.py", (SILENT % "hint").replace("pass", "pass  # the file may be gone by now"))
+        self.repo.commit()
+        self.assertEqual(self.repo.tool("catches", self.base)[0], 1)
+        code, said = self.repo.tool("catches", self.base, "--comments")
+        self.assertEqual(code, 0)
+        self.assertIn('app/hint.py:4  "the file may be gone by now"', said)
+
     def test_nothing_new(self):
         self.repo.write("a.py", "A = 2\n")
         self.repo.commit()

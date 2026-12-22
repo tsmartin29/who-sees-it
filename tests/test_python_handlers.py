@@ -169,6 +169,33 @@ class AReason(unittest.TestCase):
         self.assertEqual(self.reasons(handler("log.debug('quiet: only the hint is missing')")), [None])
 
 
+class AnyCommentAsAReason(unittest.TestCase):
+    """For a project that does not know the two words yet: a sentence in the handler will do, and is shown."""
+
+    def reasons(self, comment, **options):
+        return [h.reason for h in tool.python_handlers(handler("pass  " + comment), comments=True, **options)]
+
+    def test_a_sentence(self):
+        self.assertEqual(self.reasons("# the file may be gone by now"), ['"the file may be gone by now"'])
+
+    def test_the_two_words_still_come_first(self):
+        self.assertEqual(self.reasons("# the file may be gone, quiet: only the hint is missing"), ["quiet: only the hint is missing"])
+
+    def test_a_word_or_two_is_not_a_sentence(self):
+        for comment in ("# ignore", "# best effort", "# ignore errors here"):
+            with self.subTest(comment=comment):
+                self.assertEqual(self.reasons(comment), [None])
+
+    def test_a_note_for_a_program_or_for_later_is_not_a_reason(self):
+        for comment in ("# noqa: BLE001 and some more words", "# pylint: disable=broad-except,unused-variable for now ok", "# type: ignore because of the stubs",
+                        "# TODO: tell the user about this", "# pragma: no cover on this line", "# nosec B110 on this very line"):
+            with self.subTest(comment=comment):
+                self.assertEqual(self.reasons(comment), [None])
+
+    def test_not_unless_it_is_asked_for(self):
+        self.assertEqual([h.reason for h in tool.python_handlers(handler("pass  # the file may be gone by now"))], [None])
+
+
 class WhereItLooks(unittest.TestCase):
     TWO = handler("pass") + handler("pass").replace("load", "save")      # handlers on lines 4 and 9
 
@@ -179,8 +206,9 @@ class WhereItLooks(unittest.TestCase):
         self.assertEqual([h.line for h in tool.python_handlers(self.TWO, new={10})], [9])
         self.assertEqual([h.line for h in tool.python_handlers(self.TWO, new={3})], [])
 
-    def test_the_head_is_the_line_as_written(self):
+    def test_the_head_is_the_handler_without_its_comment(self):
         self.assertEqual(tool.python_handlers(handler("pass"))[0].head, "except Exception:")
+        self.assertEqual(tool.python_handlers(handler("pass", "except Exception:      # never mind"))[0].head, "except Exception:")
 
 
 if __name__ == "__main__":
