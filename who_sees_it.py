@@ -541,8 +541,8 @@ def show_changes(got):
         print("who-sees-it: no new error handler hides its failure (%s read)" % _many(got.read, "file"))
     if given:
         print("%s%s with a reason. Whoever reads the change, read these too:" % ("\n" if asked else "", _many(len(given), "new error handler")))
-    for path, h in given:
-        print("%s:%d  %s" % (path, h.line, h.reason))
+    for path, h in given:                                      # of a long one the end, where the handler's own comment is
+        print("%s:%d  %s" % (path, h.line, h.reason if len(h.reason) < 200 else '"... ' + h.reason[-180:].split(" ", 1)[1]))
     for path in got.unread:
         print("could not read %s" % path)
     return 2 if got.unread else 1 if asked else 0

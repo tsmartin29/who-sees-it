@@ -51,8 +51,10 @@ The check passes, and it prints that sentence for whoever reviews the change. On
 | only a debug or info line | any other call, such as `show(error)` |
 | `with suppress(Exception):` | a message or a variable is returned |
 | `.catch(() => {})` on a promise | narrow errors such as `KeyError` or `FileNotFoundError`, whose name says what was expected |
+| | only cleaning up failed, such as `close()` or `unlink()` |
+| | in JavaScript, all that was tried is reading a text: `JSON.parse(t)`, `new URL(u)` |
 
-`--strict` also asks about narrow errors and counts no log line as seen. `--comments` takes any comment of four words or more for a reason, for a project that does not use the two words yet. Test files are skipped unless you add `--tests`. Only handlers with a new or changed line are read, so an old project can start today.
+`--strict` asks about narrow errors, clean-up and parsing too, and counts no log line as seen. `--comments` takes any comment of four words or more for a reason, for a project that does not use the two words yet. Test files are skipped unless you add `--tests`, and code in folders such as `vendor` and `node_modules` is never read. Only handlers with a new or changed line are read, so an old project can start today.
 
 ## A fix and its two tests
 
@@ -65,7 +67,7 @@ Red-without-fix: tests/test_clock.py::test_midnight
 Still-works: tests/test_clock.py::test_noon
 ```
 
-The first one saw the fault. The second one covers something the fix could have broken.
+The first one saw the fault. The second one covers something the fix could have broken. Fixes that only change documentation are not asked.
 
 ```
 $ python3 who_sees_it.py fixes main --prove "python -m pytest -q {test}"
@@ -107,7 +109,24 @@ What I did not find in December 2026 is one small tool that asks for the reason 
 
 ## Tried on open projects
 
-PENDING
+On December 22, 2026 the tool read 1,000 commits each of four well-known projects, with `--comments`, because they do not use the two words:
+
+| | Files read | Already explained | Asked about | Worth asking | False alarm |
+|---|---|---|---|---|---|
+| Django | 382 | 4 | 4 | 0 | 4 |
+| Home Assistant | 899 | 7 | 13 | 4 | 9 |
+| Immich | 527 | 0 | 3 | 1 | 2 |
+| Zulip | 585 | 2 | 0 | 0 | 0 |
+| **Together** | **2,393** | **13** | **20** | **5** | **15** |
+
+- **Three of four questions were false alarms.** There were few of them: one question in 200 commits.
+- **What the five have in common:** something failed, and the code went on as if there was nothing to find. In one, a search of the network that failed looks the same as a search that found nothing. Only a debug line tells them apart.
+- **None of the five is an empty handler or one that catches everything**, so the rules for those let them pass.
+- **One of the 13 explanations was accepted wrongly.** The comment beside it was about something else.
+
+[Every one of the 33 is listed](proof/open-projects.md) with its verdict and a link to the code. The verdicts are those of an AI agent, Claude, that read each one. The rules were tuned on 1,000 newer commits of the same projects, which are not counted here, and were not changed afterwards.
+
+In the same 4,000 commits, 1,038 say in their first line that they fix something and change more than documentation. 434 of those change no test file.
 
 ## Limits
 
@@ -124,4 +143,4 @@ PENDING
 python3 -m unittest discover -s tests
 ```
 
-130 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.
+131 tests, no packages needed. They run on Python 3.9, 3.12 and 3.15, and they run the examples on this page too.

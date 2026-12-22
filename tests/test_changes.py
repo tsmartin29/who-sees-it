@@ -133,6 +133,15 @@ class TheCommand(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('app/hint.py:4  "the file may be gone by now"', said)
 
+    def test_of_a_long_reason_the_end_is_shown(self):
+        """The handler's own comment comes last, after the ones above the try."""
+        self.repo.write("app/hint.py", "# %s\ntry:\n    work()\nexcept Exception:\n    pass  # the file may be gone by now\n" % ("what this is about " * 20))
+        self.repo.commit()
+        code, said = self.repo.tool("catches", self.base, "--comments")
+        line = next(l for l in said.split("\n") if l.startswith("app/hint.py"))
+        self.assertLess(len(line), 230)
+        self.assertTrue(line.endswith('the file may be gone by now"'), line)
+
     def test_nothing_new(self):
         self.repo.write("a.py", "A = 2\n")
         self.repo.commit()
