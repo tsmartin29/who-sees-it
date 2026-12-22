@@ -185,6 +185,9 @@ class AReason(unittest.TestCase):
         text = "try:\n    work()  # quiet: this is about the work\nexcept Exception:\n    pass\n"
         self.assertEqual(self.reasons(text), [None])
 
+    def test_with_a_capital(self):
+        self.assertEqual(self.reasons(handler("pass  # Quiet: only the hint is missing")), ["quiet: only the hint is missing"])
+
     def test_one_word_is_not_a_reason(self):
         self.assertEqual(self.reasons(handler("pass  # quiet: ok")), [None])
 

@@ -142,6 +142,41 @@ class TheCommand(unittest.TestCase):
         self.assertLess(len(line), 230)
         self.assertTrue(line.endswith('the file may be gone by now"'), line)
 
+    def test_no_commit_at_all(self):
+        code, said = self.repo.tool("catches", "main")
+        self.assertEqual((code, said), (2, "who-sees-it: nothing to look at, there is no commit between main and HEAD\n"))
+
+    def test_changes_that_are_not_committed_yet(self):
+        self.repo.write("app/sync.py", SILENT % "sync")
+        self.repo.write("a.py", "A = 2\n")
+        self.repo.write("notes.txt", "not code\n")
+        code, said = self.repo.tool("catches", "main")
+        self.assertEqual(code, 2)
+        self.assertIn("2 changed files are not committed yet and were not read: a.py, app/sync.py", said)
+        self.repo.git("add", "a.py")
+        self.repo.git("commit", "-q", "-m", "half of it")
+        code, said = self.repo.tool("catches", self.base)
+        self.assertEqual(code, 2)
+        self.assertIn("1 changed file is not committed yet and was not read: app/sync.py", said)
+
+    def test_no_code_was_changed(self):
+        self.repo.write("notes.txt", "not code\n")
+        self.repo.commit()
+        code, said = self.repo.tool("catches", self.base)
+        self.assertEqual((code, said), (0, "who-sees-it: nothing to read, this change has no Python, JavaScript or TypeScript file outside the tests\n"))
+
+    def test_from_a_folder_inside_the_project(self):
+        self.repo.write("app/sync.py", SILENT % "sync")
+        self.repo.write("web/a.js", "ok();\n")
+        self.repo.commit()
+        self.assertIn("app/sync.py:4", self.repo.tool("catches", self.base, folder="web")[1])
+
+    def test_outside_a_git_project(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as outside:
+            code, said = self.repo.tool("catches", "main", folder=outside)
+        self.assertEqual((code, said), (2, "who-sees-it: this folder is not in a git project\n"))
+
     def test_nothing_new(self):
         self.repo.write("a.py", "A = 2\n")
         self.repo.commit()

@@ -20,7 +20,7 @@ Found = namedtuple("Found", "path handler")
 Changes = namedtuple("Changes", "found unread read")         # unread: files it could not read, read: how many it did
 
 # A reason has to be a sentence: which screen, log or person shows the failure, or why nobody needs to know.
-REASON = re.compile(r"\b(seen|quiet):\s*(\S+(?:\s+\S+){2,})")
+REASON = re.compile(r"\b((?i:seen|quiet)):\s*(\S+(?:\s+\S+){2,})")
 NO_REASON = re.compile(r"\s*(noqa|type: ?ignore|pylint|pragma|nosec|mypy|pyright|ruff|fmt|isort|eslint|@ts-|ts-|prettier|istanbul|c8|biome|todo|fixme|xxx|hack)\b", re.I)
 
 # `except KeyError: return None` says itself what was expected. These are only asked about with --strict.
@@ -121,7 +121,7 @@ def _reason(first, last, lines, notes, any_comment=False, under=(), above=0):
     for note in given:
         m = REASON.search(note)
         if m:
-            return "%s: %s" % (m.group(1), m.group(2).replace("*/", "").strip())
+            return "%s: %s" % (m.group(1).lower(), m.group(2).replace("*/", "").strip())
     said = [re.sub(r"^\s*(#+|//+|/\*+|\*)|\*/\s*$", "", note) for note in given]
     said = " ".join(" ".join(s for s in said if not NO_REASON.match(s)).split())
     return '"%s"' % said if any_comment and len(said.split()) > 3 else None
@@ -416,22 +416,34 @@ def _added_lines(repo, base, tip):
 RED, STILL = "Red-without-fix", "Still-works"
 FIX = r"([\w ./-]{1,30}: )?(bug ?fix|hot ?fix|fix(es|ed)?)\b(?!-)"
 MISSING = re.compile(r"ImportError|ModuleNotFoundError|NameError|AttributeError: (module|type object)|Cannot find module|is not a function|is not defined")
+BROKEN = "who-sees-it broke this file on purpose (((\n"
 
-Fix = namedtuple("Fix", "commit subject wrong proof tests")   # wrong, proof: sentences. tests: it changes a test file
+Fix = namedtuple("Fix", "commit subject wrong unsure proof tests")      # wrong, unsure, proof: lines to print. tests: it changes a test file
 
 
-def fixes(repo, base, tip="HEAD", word=FIX, command=None, seconds=300):
-    """Every fix between base and tip, with what is wrong with its two tests. command: run them, with the fix and without."""
-    out = []
-    for commit in git(repo, "rev-list", "--reverse", "--no-merges", "%s..%s" % (base, tip)).split():
+class CannotRun(Exception):
+    pass
+
+
+def commits(repo, base, tip="HEAD"):
+    return git(repo, "rev-list", "--reverse", "--no-merges", "%s..%s" % (base, tip)).split()
+
+
+def fixes(repo, base, tip="HEAD", word=FIX, command=None, seconds=300, links=()):
+    """-> (every fix between base and tip with what is known about its two tests, how many other commits there are)
+    command: run the tests, with the fix and without it. links: what the copy needs besides what is in git."""
+    out, others = [], 0
+    for commit in commits(repo, base, tip):
         subject, _, body = git(repo, "show", "-s", "--format=%B", commit).partition("\n")
-        if re.match(word, subject, re.I) and not all(TEXTS.search(p) for _, p in _touched(repo, commit) or [("M", "")]):
+        if not re.match(word, subject, re.I):
+            others += 1
+        elif not all(TEXTS.search(p) for _, p in _touched(repo, commit) or [("M", "")]):
             named, wrong = _named(repo, commit, body)
-            proof = []
+            unsure = proof = []
             if command and not wrong:
-                wrong, proof = _prove(repo, commit, named, command, seconds)
-            out.append(Fix(commit, subject, wrong, proof, any(TESTS.search(p) for _, p in _touched(repo, commit))))
-    return out
+                wrong, unsure, proof = _prove(repo, commit, named, command, seconds, links)
+            out.append(Fix(commit, subject, wrong, unsure, proof, any(TESTS.search(p) for _, p in _touched(repo, commit))))
+    return out, others
 
 
 def _named(repo, commit, body):
@@ -466,55 +478,84 @@ def _touched(repo, commit):
     return list(zip(parts[::2], parts[1::2]))
 
 
-def _prove(repo, commit, named, command, seconds):
-    """Runs both tests as they are, takes the fix out in a copy, and runs them again. -> (what is wrong, what is proved)"""
+def _prove(repo, commit, named, command, seconds, links):
+    """Runs both tests as they are, takes the fix out in a copy, and runs them again. -> (what is wrong, what it cannot tell, what is proved)"""
     code = [(how, path) for how, path in _touched(repo, commit) if not TESTS.search(path)]
     if not code:
-        return ["it changes nothing but tests, so there is no fix to take out"], []
+        return ["not proved: it changes nothing but tests, so there is no fix to take out"], [], []
+    if _words(command, named[RED]) == _words(command, named[STILL]):
+        return [], ["could not tell: the command is the same for both tests. It needs {test}, or {file} and {name}"], []
     red, still = ("%s::%s" % named[what] for what in (RED, STILL))
-    with _copy(repo, commit) as copy:
-        wrong = ["%s is red with the fix in" % name for what, name in ((RED, red), (STILL, still))
-                 if _run(copy, command, named[what], seconds)[0]]
-        if wrong:
-            return wrong, []
-        for how, path in code:
+    with _copy(repo, commit, links) as copy:
+        for what, name in ((RED, red), (STILL, still)):
+            failed, said = _run(repo, copy, command, named[what], seconds)
+            if failed:
+                return [], ["could not tell: %s is red even with the fix in. Either the fix does not work, or the test "
+                            "cannot run in a copy (see --link). It printed:%s" % (name, _end_of(said))], []
+        for how, path in code:                                 # the fix goes out
             if how == "A":
                 os.remove(os.path.join(copy, path))
             else:
                 git(copy, "checkout", "-q", commit + "~1", "--", path)
-        failed, said = _run(copy, command, named[RED], seconds)
+        wrong = []
+        failed, said = _run(repo, copy, command, named[RED], seconds)
+        if failed and MISSING.search(said):
+            wrong.append("not proved: %s is red only because something new is missing without the fix" % red)
+        if _run(repo, copy, command, named[STILL], seconds)[0]:
+            wrong.append("not proved: %s was red before the fix too, so it does not show that something still works" % still)
         if not failed:
-            wrong.append("%s stays green without the fix, so it never saw the fault" % red)
-        elif MISSING.search(said):
-            wrong.append("%s is red only because something new is missing without the fix, so it never saw the fault" % red)
-        if _run(copy, command, named[STILL], seconds)[0]:
-            wrong.append("%s was red before the fix too, so it does not show that something still works" % still)
-    return wrong, [] if wrong else ["proved: %s goes red without the fix, %s stays green" % (red, still)]
+            for _, path in code:                               # green: does it read these files at all?
+                os.makedirs(os.path.dirname(os.path.join(copy, path)), exist_ok=True)
+                with open(os.path.join(copy, path), "w") as f:
+                    f.write(BROKEN)
+            if not _run(repo, copy, command, named[RED], seconds)[0]:
+                return [], ["could not tell: %s stays green without the fix, but it does not read the changed files in the copy at all. "
+                            "Either it tests something else, or it runs an installed or built version of your code" % red], []
+            wrong.insert(0, "not proved: %s stays green without the fix" % red)
+    return wrong, [], [] if wrong else ["proved: %s goes red without the fix, %s stays green" % (red, still)]
+
+
+def _end_of(said, lines=8):
+    return "".join("\n      | " + line[:150] for line in [line for line in said.split("\n") if line.strip()][-lines:]) or " nothing"
 
 
 @contextlib.contextmanager
-def _copy(repo, commit):
-    """A second working folder at this commit, away from the one you work in, and gone afterward."""
+def _copy(repo, commit, links=()):
+    """A second working folder at this commit, away from the one you work in, and gone afterward. Installed libraries are not in git, so it gets a link to them."""
     home = tempfile.mkdtemp(prefix="who-sees-it-")
     copy = os.path.join(home, "copy")
+    libraries = [os.path.join(os.path.dirname(p), "node_modules") for p in git(repo, "ls-files", "-z", "--", "package.json", "*/package.json").split("\0") if p]
     try:
         git(repo, "worktree", "add", "-q", "--detach", copy, commit)
+        for path in ["node_modules", ".venv", "venv", *libraries, *links]:
+            here, there = os.path.join(repo, path), os.path.join(copy, path)
+            if os.path.exists(here) and not os.path.lexists(there) and os.path.isdir(os.path.dirname(there)):
+                os.symlink(here, there)
         yield copy
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)                # takes the links away, never what they point to
         git(repo, "worktree", "prune")
 
 
-def _run(copy, command, test, seconds):
-    """Runs one test. -> (it failed, what it printed). There is no shell: a commit message cannot smuggle a command in."""
+def _words(command, test):
+    """The words of the command for this test. There is no shell: a commit message cannot smuggle a command in."""
     words = {"{test}": "%s::%s" % test, "{file}": test[0], "{name}": test[1]}
-    args = [re.sub(r"\{(test|file|name)\}", lambda m: words[m.group(0)], a) for a in shlex.split(command)]
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")        # a kept .pyc could still hold the fix
+    return [re.sub(r"\{(test|file|name)\}", lambda m: words[m.group(0)], a) for a in shlex.split(command)]
+
+
+def _run(repo, copy, command, test, seconds):
+    """Runs one test. -> (it failed, what it printed)"""
+    args = _words(command, test)
+    paths = [p.replace(repo, copy, 1) if p.startswith(repo) else p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",        # a kept .pyc could still hold the fix
+               PYTHONPATH=os.pathsep.join([os.path.join(copy, "src"), copy, *paths]))      # before a project that is installed in place
     try:
         run = subprocess.run(args, cwd=copy, env=env, timeout=seconds, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         return True, "not finished after %d seconds" % seconds
+    except OSError as e:
+        raise CannotRun('cannot run "%s": %s%s' % (args[0], e.strerror, ". On this computer it may be called python3" if args[0] == "python" else ""))
     return run.returncode != 0, run.stdout
 
 
@@ -525,8 +566,26 @@ HOW_TO_ANSWER = """Make the failure visible, or write in the handler who sees it
     quiet: only the hint is missing, the button still works"""
 
 
-def _many(n, thing):
-    return "%d %s%s" % (n, thing, "" if n == 1 else "s")
+def _many(n, thing, more=""):
+    return "%d %s" % (n, thing if n == 1 else more or thing + "s")
+
+
+def not_committed(repo, tests=False):
+    """The changed files it would read if they were committed."""
+    parts, out = git(repo, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all").split("\0"), []
+    for path in sorted(p[3:] for p in parts if p):
+        if path.endswith((".py",) + SCRIPTS) and not NOT_YOURS.search(path) and (tests or not TESTS.search(path)):
+            out.append(path)
+    return out
+
+
+def show_waiting(waiting):
+    """-> the exit code: 2 when there are files it has not read"""
+    if waiting:
+        print("who-sees-it: %s committed yet and %s not read: %s%s" % (
+            _many(len(waiting), "changed file is not", "changed files are not"), "was" if len(waiting) == 1 else "were",
+            ", ".join(waiting[:5]), ", ..." if len(waiting) > 5 else ""))
+    return 2 if waiting else 0
 
 
 def show_changes(got):
@@ -537,6 +596,8 @@ def show_changes(got):
         print("%s:%d  %s  (%s)" % (path, h.line, h.head[:100], h.why))
     if asked:
         print("\n%s nobody would see (%s read)\n%s" % (_many(len(asked), "new error handler"), _many(got.read, "file"), HOW_TO_ANSWER))
+    elif not got.read and not got.unread:
+        print("who-sees-it: nothing to read, this change has no Python, JavaScript or TypeScript file outside the tests")
     elif not given and not got.unread:
         print("who-sees-it: no new error handler hides its failure (%s read)" % _many(got.read, "file"))
     if given:
@@ -548,42 +609,68 @@ def show_changes(got):
     return 2 if got.unread else 1 if asked else 0
 
 
-def show_fixes(got, proved=False):
-    """Prints them. -> the exit code: 0 when every fix has its two tests (and is proved, when that was asked), else 1."""
+def show_fixes(got, others, proved=False):
+    """Prints them. -> the exit code: 0 when every fix has its two tests (and is proved, when that was asked), 1 when one has not, 2 when it cannot tell."""
     for fix in got:
-        if fix.wrong or fix.proof:
-            print("\n    ".join(["%s  %s" % (fix.commit[:9], fix.subject[:90])] + (fix.wrong or fix.proof)))
-    bad, bare = sum(bool(f.wrong) for f in got), sum(not f.tests for f in got)
-    good = len(got) - bad
-    print("who-sees-it: %d fix%s: %s%s" % (
-        len(got), "" if len(got) == 1 else "es",
-        "%d proved, %d not proved" % (good, bad) if proved else "%d name%s both tests, %d do not" % (good, "s" if good == 1 else "", bad),
-        ". %d change%s no test file" % (bare, "s" if bare == 1 else "") if bare else ""))
-    return 1 if bad else 0
+        if fix.wrong or fix.unsure or fix.proof:
+            print("\n    ".join(["%s  %s" % (fix.commit[:9], fix.subject[:90])] + (fix.wrong or fix.unsure or fix.proof)))
+    bad, unsure, bare = sum(bool(f.wrong) for f in got), sum(bool(f.unsure) for f in got), sum(not f.tests for f in got)
+    good = len(got) - bad - unsure
+    print("who-sees-it: %s: %s%s%s" % (
+        _many(len(got), "fix", "fixes"),
+        "%d proved, %d not proved, %d could not be checked" % (good, bad, unsure) if proved else "%s both tests, %d do not" % (_many(good, "names", "name"), bad),
+        ". %s no test file" % _many(bare, "changes", "change") if bare else "",
+        ". %s not say in its first line that it is a fix" % _many(others, "other commit does", "other commits do") if others else ""))
+    return 1 if bad else 2 if unsure else 0
+
+
+def _options():
+    ask = argparse.ArgumentParser(prog="who_sees_it.py", description="Two questions about a change: would the test of a fix have caught the fault, and if something new fails, who finds out?")
+    sub = ask.add_subparsers(dest="what", required=True)
+    one = sub.add_parser("catches", help="new error handlers that hide the failure")
+    two = sub.add_parser("fixes", help="fixes that do not name their two tests, or whose test does not see the fault")
+    for p in (one, two):
+        p.add_argument("base", help="where the change started, for example main. The change has to be committed")
+        p.add_argument("tip", nargs="?", default="HEAD", help="where it ends (default: HEAD, your last commit)")
+    one.add_argument("--strict", action="store_true", help="ask about narrow errors too (KeyError), and treat every log line as unseen")
+    one.add_argument("--tests", action="store_true", help="read test files too")
+    one.add_argument("--comments", action="store_true", help='take any comment of four words or more for a reason, not only "seen:" and "quiet:"')
+    two.add_argument("--word", default=FIX, metavar="REGEX", help="how the first line of a fix starts (default: fix, fixes, fixed, bugfix or hotfix, also after a word and a colon)")
+    two.add_argument("--allow-none", action="store_true", help="it is fine when no commit is a fix (exit code 0 instead of 2)")
+    two.add_argument("--prove", metavar="COMMAND", help='run the tests, with the fix and without: "python3 -m pytest -q {test}" or "npx jest {file} -t {name}"')
+    two.add_argument("--link", action="append", default=[], metavar="PATH", help="something the tests need that is not in git, for example .env (node_modules, .venv and venv are linked by themselves)")
+    two.add_argument("--seconds", type=int, default=300, help="how long one test may take (default: 300)")
+    return ask
+
+
+def look(given):
+    """Does what was asked. -> the exit code"""
+    try:
+        repo = git(".", "rev-parse", "--show-toplevel").strip()
+    except GitError:
+        raise GitError("this folder is not in a git project")
+    waiting = not_committed(repo, getattr(given, "tests", False)) if given.tip == "HEAD" else []
+    n = len(commits(repo, given.base, given.tip))
+    if not n:
+        print("who-sees-it: nothing to look at, there is no commit between %s and %s" % (given.base, given.tip))
+        return show_waiting(waiting) or 2
+    if given.what == "catches":
+        code = show_changes(changes(repo, given.base, given.tip, given.strict, given.tests, given.comments))
+        later = show_waiting(waiting)
+        return code or later
+    got, others = fixes(repo, given.base, given.tip, given.word, given.prove, given.seconds, given.link)
+    if got:
+        return show_fixes(got, others, bool(given.prove))
+    print("who-sees-it: none of the %s between %s and %s says in its first line that it is a fix (fix, fixes, fixed, bugfix or hotfix at the start; "
+          "--word for your own) and changes more than documentation" % (_many(n, "commit"), given.base, given.tip))
+    return 0 if given.allow_none else 2
 
 
 def main(argv=None):
-    ask = argparse.ArgumentParser(prog="who_sees_it.py", description="When this fails, who sees it? Reads a change, not a whole project.")
-    sub = ask.add_subparsers(dest="what", required=True)
-    one = sub.add_parser("catches", help="new error handlers that hide the failure")
-    one.add_argument("base", help="the branch or commit the change started from, for example main")
-    one.add_argument("tip", nargs="?", default="HEAD", help="the change (default: HEAD)")
-    one.add_argument("--strict", action="store_true", help="ask about narrow errors too (KeyError), and count no log line as seen")
-    one.add_argument("--tests", action="store_true", help="read test files too")
-    one.add_argument("--comments", action="store_true", help='take any comment of four words or more for a reason, not only "seen:" and "quiet:"')
-    two = sub.add_parser("fixes", help="fixes that do not name their two tests")
-    two.add_argument("base", help="as above")
-    two.add_argument("tip", nargs="?", default="HEAD", help="as above")
-    two.add_argument("--word", default=FIX, metavar="REGEX", help="how the first line of a fix starts (default: fix, fixes, fixed, bugfix, hotfix)")
-    two.add_argument("--prove", metavar="COMMAND", help='run the tests, with the fix and without: "python -m pytest -q {test}" or "npx jest {file} -t {name}"')
-    two.add_argument("--seconds", type=int, default=300, help="how long one test may take (default: 300)")
-    given = ask.parse_args(argv)
     try:
-        if given.what == "fixes":
-            return show_fixes(fixes(".", given.base, given.tip, given.word, given.prove, given.seconds), bool(given.prove))
-        return show_changes(changes(".", given.base, given.tip, given.strict, given.tests, given.comments))
-    except GitError as e:
-        print("who-sees-it: git says: %s" % e, file=sys.stderr)
+        return look(_options().parse_args(argv))
+    except (GitError, CannotRun) as e:
+        print("who-sees-it: %s" % str(e).split("\n")[0], file=sys.stderr)
         return 2
 
 

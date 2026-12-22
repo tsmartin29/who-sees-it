@@ -35,8 +35,8 @@ class Repo:
         self.git("commit", "-q", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def tool(self, *args):
+    def tool(self, *args, folder=""):
         """-> (exit code, everything the tool printed)"""
         env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
-        run = subprocess.run([sys.executable, TOOL, *args], cwd=self.dir, capture_output=True, text=True, env=env)
+        run = subprocess.run([sys.executable, TOOL, *args], cwd=os.path.join(self.dir, folder), capture_output=True, text=True, env=env)
         return run.returncode, run.stdout + run.stderr
