@@ -135,7 +135,7 @@ Only handlers with a new or changed line are read, so an old project can start t
 |---|---|
 | 0 | All is well. |
 | 1 | A fix is not proved, or a failure is hidden. |
-| 2 | The tool could not look: nothing is committed, no commit is a fix, a file could not be read, or a test could not run. |
+| 2 | The tool could not look, or could not tell: nothing is committed, no commit is a fix, a file could not be read, or something else than the fix may have made the difference. |
 
 ## On a pull request
 
